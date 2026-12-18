@@ -68,7 +68,11 @@ jobs:
   stale-candidate:
     name: Stale-profile PGSO candidate (Linux arm64)
     needs: decide
-    if: needs.decide.outputs.run == 'true'
+    # The candidate is built from a release dry run on this repository's main.
+    # A fork has none until that workflow has completed there, and GitHub
+    # answers 404 for a workflow the default branch does not have yet. Only
+    # vercel-labs/fx runs the candidate. The decision job still runs.
+    if: needs.decide.outputs.run == 'true' && github.repository == 'vercel-labs/fx'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
