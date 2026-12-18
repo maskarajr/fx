@@ -63,10 +63,25 @@ jobs:
           base="$(scripts/ci-diff-base.sh)"
           runner="$RUNNER_TEMP/arch-v2-base"
           mkdir "$runner"
-          git archive --format=tar "$base" ci/arch-v2 scripts | tar -x -C "$runner"
-          if [ "$(git rev-parse "$base:ci/arch-v2/run.py")" = 4e9d1a5f842ccf02caf3e1e677e9d72253dcb163 ]; then
-            echo "::notice::the base commit's runner has no --tree; running this pull request's runner once"
-            runner="$GITHUB_WORKSPACE"
+          # Fork main can predate ci/arch-v2. An upstream merge's second
+          # parent has the runner. Diff against that parent so files upstream
+          # already moved are not new work on this pull request.
+          if ! git cat-file -e "$base:ci/arch-v2/run.py" 2>/dev/null; then
+            upstream="$HEAD_SHA^2"
+            if git cat-file -e "$upstream:ci/arch-v2/run.py" 2>/dev/null; then
+              echo "::notice::the base commit has no ci/arch-v2 runner; using the upstream parent"
+              git archive --format=tar "$upstream" ci/arch-v2 scripts | tar -x -C "$runner"
+              base="$(git rev-parse "$upstream^{commit}")"
+            else
+              echo "::notice::no ci/arch-v2 runner on the base; running this pull request's runner once"
+              runner="$GITHUB_WORKSPACE"
+            fi
+          else
+            git archive --format=tar "$base" ci/arch-v2 scripts | tar -x -C "$runner"
+            if [ "$(git rev-parse "$base:ci/arch-v2/run.py")" = 4e9d1a5f842ccf02caf3e1e677e9d72253dcb163 ]; then
+              echo "::notice::the base commit's runner has no --tree; running this pull request's runner once"
+              runner="$GITHUB_WORKSPACE"
+            fi
           fi
           python3 "$runner/ci/arch-v2/run.py" ci \
             --tree "$GITHUB_WORKSPACE" \
