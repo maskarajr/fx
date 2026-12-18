@@ -1,7 +1,8 @@
 const std = @import("std");
+const child_env = @import("../child_env/child_env.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const session_layout = @import("../session/session_layout.zig");
-const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -9,14 +10,14 @@ pub const max_authority_text_bytes: usize = 4096;
 pub const max_command_bytes: usize = 64 * 1024;
 pub const max_shell_path_bytes: usize = 4096;
 pub const max_write_bytes: usize = 64 * 1024;
-pub const max_write_items: usize = 4096;
-pub const max_match_bytes: usize = 4096;
-pub const max_monitor_definitions: usize = 32;
-pub const max_list_results: usize = 256;
+const max_write_items: usize = 4096;
+const max_match_bytes: usize = 4096;
+const max_monitor_definitions: usize = 32;
+const max_list_results: usize = 256;
 pub const max_cell_text_bytes: usize = 64;
 pub const max_render_snapshot_bytes: usize = 8 * 1024 * 1024;
 pub const max_checkpoint_payload_bytes: usize = 64 * 1024 * 1024;
-pub const max_read_output_bytes: usize = 1024 * 1024;
+const max_read_output_bytes: usize = 1024 * 1024;
 pub const max_dimension: u16 = 4096;
 
 pub const Action = enum {
@@ -40,14 +41,14 @@ pub const Lifecycle = enum {
     closed,
 };
 
-pub const LifecycleEvent = enum {
+const LifecycleEvent = enum {
     child_started,
     child_exited,
     host_lost,
     close,
 };
 
-pub const LifecycleTransitionError = error{InvalidLifecycleTransition};
+const LifecycleTransitionError = error{InvalidLifecycleTransition};
 
 pub fn transition_lifecycle(
     current: Lifecycle,
@@ -127,7 +128,7 @@ pub const Backend = enum {
     tmux,
 };
 
-pub const PersistenceLevel = enum {
+const PersistenceLevel = enum {
     durable,
 };
 
@@ -152,7 +153,7 @@ pub const ReturnCondition = union(enum) {
     }
 };
 
-pub const PollSchedule = struct {
+const PollSchedule = struct {
     interval_ms: u64,
 
     pub fn validate(self: PollSchedule) error{InvalidSchedule}!void {
@@ -196,7 +197,7 @@ pub const NamedKey = enum {
     page_down,
 };
 
-pub const ControlInput = struct {
+const ControlInput = struct {
     character: u8,
 
     pub fn validate(self: ControlInput) error{InvalidControlInput}!void {
@@ -246,7 +247,7 @@ pub const Signal = enum {
     kill,
 };
 
-pub const ClosePolicy = enum {
+const ClosePolicy = enum {
     graceful,
     force,
 };
@@ -295,6 +296,33 @@ pub const StartRequest = struct {
     timeout_ms: ?u64 = null,
     dimensions: ?Dimensions = null,
     persistence: ?StartPersistence = null,
+    /// What the terminal's shell gets (`child_env`): the chat and the agent
+    /// below it that starts the terminal.
+    identity: child_env.Identity = .{},
+    /// More variables the terminal's shell gets, set after `identity`'s, such
+    /// as the ones that let its command reach the `fx mcp call` bridge.
+    environment: []const EnvironmentVariable = &.{},
+    /// A caller that indexes the terminal itself sets this. The registry
+    /// then keeps the id hidden from the other calls of the process after
+    /// `start` returns, and the caller ends that with `Runtime.endStart`
+    /// once it has indexed the terminal. A start that fails leaves nothing
+    /// to end.
+    retain_in_flight: bool = false,
+};
+
+/// One variable a terminal's shell gets. `name` is a shell variable name that
+/// fx itself chose; the bootstrap writes it as it is and quotes `value`.
+pub const EnvironmentVariable = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Tells the caller once that a terminal has ended, so what the caller holds
+/// for its command can end with it. `notify` runs without a lock of the
+/// terminal held and must not call into the terminal runtime.
+pub const EndNotice = struct {
+    id: u64,
+    notify: *const fn (id: u64) void,
 };
 
 pub const StartPersistence = struct {
@@ -690,6 +718,9 @@ fn clone_start_request(alloc: Allocator, request: StartRequest) Allocator.Error!
         }
     else
         null;
+    errdefer if (persistence) |value| deinit_authority_grant(alloc, value.grant);
+    const environment = try clone_environment(alloc, request.environment);
+    errdefer deinit_environment(alloc, environment);
     return .{
         .cwd = cwd,
         .command = command,
@@ -700,7 +731,41 @@ fn clone_start_request(alloc: Allocator, request: StartRequest) Allocator.Error!
         .timeout_ms = request.timeout_ms,
         .dimensions = request.dimensions,
         .persistence = persistence,
+        .identity = try request.identity.dupe(alloc),
+        .environment = environment,
+        .retain_in_flight = request.retain_in_flight,
     };
+}
+
+/// A copy of `variables` that `alloc` owns; `deinit_environment` frees it.
+fn clone_environment(
+    alloc: Allocator,
+    variables: []const EnvironmentVariable,
+) Allocator.Error![]const EnvironmentVariable {
+    const copy = try alloc.alloc(EnvironmentVariable, variables.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |variable| {
+            alloc.free(variable.name);
+            alloc.free(variable.value);
+        }
+        alloc.free(copy);
+    }
+    for (variables, copy) |variable, *target| {
+        const name = try alloc.dupe(u8, variable.name);
+        errdefer alloc.free(name);
+        target.* = .{ .name = name, .value = try alloc.dupe(u8, variable.value) };
+        filled += 1;
+    }
+    return copy;
+}
+
+fn deinit_environment(alloc: Allocator, variables: []const EnvironmentVariable) void {
+    for (variables) |variable| {
+        alloc.free(variable.name);
+        alloc.free(variable.value);
+    }
+    alloc.free(variables);
 }
 
 fn clone_authority_grant(
@@ -937,6 +1002,8 @@ fn deinit_action_request(alloc: Allocator, request: *ActionRequest) void {
             if (value.persistence) |persistence| {
                 deinit_authority_grant(alloc, persistence.grant);
             }
+            value.identity.free(alloc);
+            deinit_environment(alloc, value.environment);
         },
         .read => |value| {
             alloc.free(value.session_id);
@@ -1049,7 +1116,7 @@ pub const Dimensions = struct {
     }
 };
 
-pub const RenderCursor = struct {
+const RenderCursor = struct {
     row: u16,
     column: u16,
     visible: bool = true,
@@ -1063,7 +1130,7 @@ pub const CursorShape = enum {
     bar,
 };
 
-pub const TerminalModes = struct {
+const TerminalModes = struct {
     alternate_screen: bool = false,
     origin: bool = false,
     autowrap: bool = true,
@@ -1113,6 +1180,25 @@ pub const RenderCell = struct {
 
 pub const max_render_cells: usize =
     max_render_snapshot_bytes / @sizeOf(RenderCell);
+
+/// The most rows or columns a terminal grid holds, so the most the TUI draws
+/// and `fx replay` replays. Code that walks a grid counts one past its last
+/// row or column in a `u16`, so neither side may be `maxInt(u16)`.
+pub const max_grid_side: u16 = std.math.maxInt(u16) - 1;
+
+/// Whether a grid of `cols` by `rows` is within the engine's limits: at most
+/// `max_grid_side` rows and columns, and at most `max_render_cells` cells.
+pub fn gridSizeFits(cols: u16, rows: u16) bool {
+    if (cols > max_grid_side or rows > max_grid_side) return false;
+    return @as(usize, cols) * rows <= max_render_cells;
+}
+
+/// The limits `gridSizeFits` keeps, in the words of a message that refuses a
+/// size.
+pub const grid_limits_text = std.fmt.comptimePrint(
+    "at most {d} cells, rows times columns, and at most {d} rows or columns",
+    .{ max_render_cells, max_grid_side },
+);
 
 /// Immutable row-major cell-grid projection. The producer retains ownership
 /// of `cells` and each cell's UTF-8 `text`.
@@ -1325,7 +1411,7 @@ pub const ScreenRecovery = union(enum) {
     unavailable: ScreenUnavailableReason,
 };
 
-pub fn validate_checkpoint_anchor(
+fn validate_checkpoint_anchor(
     checkpoint: CheckpointEnvelope,
     output_cursor: RawCursor,
 ) error{
@@ -1501,7 +1587,7 @@ pub const AllowedControls = packed struct {
     }
 };
 
-pub fn intersect_controls(
+fn intersect_controls(
     left: AllowedControls,
     right: AllowedControls,
 ) AllowedControls {
@@ -1631,7 +1717,7 @@ pub const AuthorityGrant = struct {
     }
 };
 
-pub const RepeatedProbeAuthority = struct {
+const RepeatedProbeAuthority = struct {
     command: []const u8,
     cwd: []const u8,
     check_schedule: PollSchedule,
@@ -1766,6 +1852,15 @@ pub const StructuredError = struct {
     pub fn validate(self: StructuredError) error{InvalidSessionId}!void {
         if (self.session_id) |session_id| try validate_session_id(session_id);
     }
+
+    /// Whether the terminal client refused the request because it already
+    /// ran all the requests it allows at once, so the same request can run
+    /// again later. The host also reports its own store and monitor limits
+    /// as `capacity_exceeded`, but not retryable, and other retryable
+    /// failures, such as a lost session, do not go away on a retry.
+    pub fn isBusyRefusal(self: StructuredError) bool {
+        return self.code == .capacity_exceeded and self.retryable;
+    }
 };
 
 pub const SessionFacts = struct {
@@ -1822,7 +1917,7 @@ pub const ReadResult = struct {
     raw_range: ?RawRange = null,
 };
 
-pub const ScreenResult = struct {
+const ScreenResult = struct {
     session: SessionFacts,
     snapshot: RenderSnapshot,
 };
@@ -1832,7 +1927,7 @@ pub const WriteResult = struct {
     accepted_bytes: u32,
 };
 
-pub const ReturnOutcomeValidationError = error{InvalidReturnOutcome};
+const ReturnOutcomeValidationError = error{InvalidReturnOutcome};
 
 pub const ReturnOutcome = union(enum) {
     started,
@@ -1869,33 +1964,33 @@ pub const WaitResult = struct {
     outcome: ReturnOutcome,
 };
 
-pub const InspectResult = struct {
+const InspectResult = struct {
     session: SessionFacts,
     shell: []const u8,
     cwd: []const u8,
     command: ?[]const u8 = null,
 };
 
-pub const ListResult = struct {
+const ListResult = struct {
     sessions: []const SessionFacts,
 };
 
-pub const ResizeResult = struct {
+const ResizeResult = struct {
     session: SessionFacts,
     dimensions: Dimensions,
 };
 
-pub const SignalResult = struct {
+const SignalResult = struct {
     session: SessionFacts,
     signal: Signal,
 };
 
-pub const CloseResult = struct {
+const CloseResult = struct {
     session: SessionFacts,
     policy: ClosePolicy,
 };
 
-pub const ResultValidationError = error{
+const ResultValidationError = error{
     InvalidResult,
     InvalidSessionId,
     InvalidAttentionState,
@@ -1912,7 +2007,7 @@ pub const ResultValidationError = error{
     InvalidReturnOutcome,
 };
 
-pub const ActionResult = union(enum) {
+const ActionResult = union(enum) {
     start: StartResult,
     read: ReadResult,
     screen: ScreenResult,
@@ -2022,12 +2117,12 @@ pub const Result = union(enum) {
     }
 };
 
-pub const OwnedScreenResult = struct {
+const OwnedScreenResult = struct {
     session: SessionFacts,
     snapshot: OwnedRenderSnapshot,
 };
 
-pub const OwnedSuccessResult = union(enum) {
+const OwnedSuccessResult = union(enum) {
     start: StartResult,
     read: ReadResult,
     screen: OwnedScreenResult,
@@ -2243,6 +2338,15 @@ fn deinit_success_result(alloc: Allocator, result: *OwnedSuccessResult) void {
         .close => |value| deinit_session_facts(alloc, value.session),
     }
     result.* = undefined;
+}
+
+test "only a retryable capacity failure is a busy refusal" {
+    try std.testing.expect((StructuredError{ .action = .signal, .code = .capacity_exceeded, .retryable = true }).isBusyRefusal());
+    // The host's own store or monitor limit.
+    try std.testing.expect(!(StructuredError{ .action = .wait, .code = .capacity_exceeded }).isBusyRefusal());
+    // A lost host session is retryable for a wait, but not busy.
+    try std.testing.expect(!(StructuredError{ .action = .wait, .code = .session_lost, .retryable = true }).isBusyRefusal());
+    try std.testing.expect(!(StructuredError{ .action = .close, .code = .session_not_found }).isBusyRefusal());
 }
 
 test "action requests own every accepted action input" {
@@ -2524,9 +2628,20 @@ fn check_owned_action_request_allocation_failures(alloc: Allocator) !void {
             },
             .proof = .{ .bytes = @splat(7) },
         },
+        .identity = .{ .session_id = "chat-1", .agent = "reviewer/helper", .parent_session_id = "outer-chat", .executable = "/opt/fx/bin/fx" },
+        .environment = &.{
+            .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-call/sock" },
+            .{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" },
+        },
     } });
     defer request.deinit(alloc);
     try request.value.validate();
+    try std.testing.expectEqualStrings("reviewer/helper", request.value.start.identity.agent.?);
+    try std.testing.expectEqualStrings("outer-chat", request.value.start.identity.parent_session_id.?);
+    try std.testing.expectEqualStrings("/opt/fx/bin/fx", request.value.start.identity.executable.?);
+    try std.testing.expectEqual(@as(usize, 2), request.value.start.environment.len);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_TOKEN", request.value.start.environment[1].name);
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-call/sock", request.value.start.environment[0].value);
 }
 
 test "owned action request cleans every allocation failure" {
@@ -3073,7 +3188,7 @@ test "authority wire encoding excludes host-authenticated process ownership" {
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try std.json.Stringify.value(claim, .{}, &output.writer);
+    try text_utils.writeJsonCompact(claim, &output.writer);
     try std.testing.expect(std.mem.find(
         u8,
         output.written(),

@@ -41,7 +41,9 @@ fn idleFooterGapAppliesTo(kind: ?TranscriptBlockKind) bool {
 }
 
 pub fn initViewport(self: anytype, metrics: *Metrics, requested_start_row: u16) !void {
-    try self.initViewportWithReservedRows(metrics, requested_start_row, 0);
+    // An empty viewport already has a footer. A launch reserves its own rows.
+    const start_row = @min(requested_start_row, self.layout.content_bottom);
+    try self.initViewportWithReservedRows(metrics, start_row, 0);
 }
 
 pub fn initViewportWithReservedRows(self: anytype, metrics: *Metrics, requested_start_row: u16, min_body_rows: u16) !void {
@@ -53,10 +55,12 @@ pub fn initViewportWithReservedRows(self: anytype, metrics: *Metrics, requested_
     if (start_row > self.layout.rows) start_row = self.layout.rows;
 
     const reserve_rows = @min(min_body_rows, self.layout.content_bottom);
-    const max_start_row = @max(@as(u16, 1), if (reserve_rows > 0)
+    // Until the first frame scrolls, every row above the launch cursor
+    // still belongs to the shell, even inside the future footer.
+    const max_start_row = if (reserve_rows > 0)
         self.layout.content_bottom - reserve_rows + 1
     else
-        self.layout.content_bottom);
+        self.layout.rows;
     debug_trace.logf("render", "initViewport requested={d} clamped={d} reserve_rows={d} target_start={d} layout={d}x{d} content_bottom={d} has_painted={s}", .{ requested_start_row, start_row, reserve_rows, max_start_row, self.layout.cols, self.layout.rows, self.layout.content_bottom, if (self.has_painted_transcript) "true" else "false" });
     if (start_row > max_start_row) {
         debug_trace.logf("render", "initViewport clamp_to_frame start={d} target={d}", .{ start_row, max_start_row });
@@ -159,7 +163,7 @@ pub fn rowForEntryId(self: anytype, entry_id: u32) ?u16 {
     ) catch null;
 }
 
-pub fn rowForEntryIdInSelection(
+fn rowForEntryIdInSelection(
     self: anytype,
     alloc: Allocator,
     entry_id: u32,
@@ -167,14 +171,14 @@ pub fn rowForEntryIdInSelection(
 ) !?u16 {
     const entry_line = try transcript_blocks.renderedEntryStartLine(
         alloc,
-        self.entries.items,
+        self.notebook.entries.items,
         entry_id,
         self.layout.cols,
         self.command_output_render.styles,
     ) orelse return null;
     return rowForLineIndex(.{
         .selection = selection,
-        .bytes = self.transcript.items,
+        .bytes = self.notebook.transcript.items,
         .line_index = entry_line,
         .cols = self.layout.cols,
         .max_row = selection.bottom_row,
@@ -182,10 +186,10 @@ pub fn rowForEntryIdInSelection(
 }
 
 pub fn transientAssistantGapRows(self: anytype) u16 {
-    var index = self.entries.items.len;
+    var index = self.notebook.entries.items.len;
     while (index > 0) {
         index -= 1;
-        const entry = self.entries.items[index];
+        const entry = self.notebook.entries.items[index];
         if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
         switch (entry) {
             .raw_bytes => |e| {
@@ -202,6 +206,7 @@ pub fn transientAssistantGapRows(self: anytype) u16 {
             .assistant_table => return default_block_gap_policy.default_gap_rows,
             .assistant_code_block => return default_block_gap_policy.default_gap_rows,
             .assistant_thematic_rule => return default_block_gap_policy.default_gap_rows,
+            .question_answers => return default_block_gap_policy.gapBetween(.unknown_raw, .assistant_turn),
             .semantic_notice => |e| return default_block_gap_policy.gapBetween(
                 transcript_blocks.blockKindForNoticeTone(e.tone),
                 .assistant_turn,
@@ -248,7 +253,7 @@ fn footerGapOffsetForVisibleTail(self: anytype) u16 {
 pub fn preservedBottomReservationRows(self: anytype) u16 {
     if (self.last_paint_bottom_reserved_rows == 0) return 0;
     if (self.pending_scroll_compact) return 0;
-    if (!idleFooterGapAppliesTo(compactTailVisibleBlockKind(self.entries.items))) return 0;
+    if (!idleFooterGapAppliesTo(compactTailVisibleBlockKind(self.notebook.entries.items))) return 0;
     return self.last_paint_bottom_reserved_rows;
 }
 

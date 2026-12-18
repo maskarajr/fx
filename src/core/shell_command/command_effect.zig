@@ -1,6 +1,11 @@
 const io_mod = @import("../shared/io.zig");
 const std = @import("std");
+const builtin_commands = @import("../../builtins/commands.zig");
 const command_lex = @import("command_lex.zig");
+const env_settings = @import("../config/env_settings.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const experiments = @import("../config/experiments.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const safe_git = @import("safe_git.zig");
 
 const max_command_bytes = 8 * 1024;
@@ -28,7 +33,9 @@ pub fn knownReversibleAutoCommand(
         return false;
     }
 
-    var argv = command_lex.tokenize_argv(alloc, trimmed) catch |err| switch (err) {
+    // tokenize_argv skips the blanks at the ends itself, and keeps an escaped
+    // one, as in `node\ `, in its word.
+    var argv = command_lex.tokenize_argv(alloc, command) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -56,12 +63,6 @@ fn isStageSeparator(token: command_lex.ArgvToken) bool {
     return std.mem.eql(u8, token.raw, "&&");
 }
 
-/// Every shell reads a word that starts with an unquoted `#` as the start of
-/// a comment, so the rest of the command never reaches the program.
-fn startsComment(raw: []const u8) bool {
-    return raw.len > 0 and raw[0] == '#';
-}
-
 fn isUnsupportedAutoOperator(token: command_lex.ArgvToken) bool {
     return isUnsupportedAutoControlOperator(token) or
         (!token.quoted and command_lex.redirection_kind(token.value) != null);
@@ -70,14 +71,7 @@ fn isUnsupportedAutoOperator(token: command_lex.ArgvToken) bool {
 fn isUnsupportedAutoControlOperator(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
     if (std.mem.eql(u8, token.value, "&&")) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, ";") or
-        std.mem.eql(u8, token.value, "(") or
-        std.mem.eql(u8, token.value, ")") or
-        std.mem.eql(u8, token.value, "{") or
-        std.mem.eql(u8, token.value, "}");
+    return command_lex.isControlOperator(token.value);
 }
 
 /// `tokens` without a trailing unquoted `2>&1`, the one redirection a
@@ -106,8 +100,7 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (tokens.len == 0) return false;
     for (tokens) |token| {
         if (isUnsupportedAutoOperator(token) or
-            tokenHasDynamicShellSyntax(token.raw) or
-            startsComment(token.raw))
+            tokenHasDynamicShellSyntax(token.raw))
         {
             return false;
         }
@@ -129,12 +122,87 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (std.mem.eql(u8, executable, "zig")) {
         return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
     }
+    if (experiment_build.included and std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
     return false;
+}
+
+/// `fx session current`, with `--json` and `--tail` counts from 1 to
+/// `session_tail_max_turns` in any order: it reads the session the command
+/// runs in and changes nothing. While the `child_cooperation` experiment is
+/// off, `fx session` reads `current` as a session id, so the command gets the
+/// review that any other `fx session` read gets.
+fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
+    if (!experiments.on(.child_cooperation)) return false;
+    if (words.len < 2 or
+        !std.mem.eql(u8, words[0].value, "session") or
+        !std.mem.eql(u8, words[1].value, "current"))
+    {
+        return false;
+    }
+    var index: usize = 2;
+    while (index < words.len) : (index += 1) {
+        const word = words[index].value;
+        if (std.mem.eql(u8, word, "--json")) continue;
+        if (std.mem.startsWith(u8, word, "--tail=")) {
+            if (!isTailCount(word["--tail=".len..])) return false;
+            continue;
+        }
+        if (std.mem.eql(u8, word, "--tail") and index + 1 < words.len and
+            isTailCount(words[index + 1].value))
+        {
+            index += 1;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// `fx session info`, with `--json` or without: it asks the live session what
+/// the command runs in and changes nothing. While the `child_cooperation`
+/// experiment is off, `fx session` reads `info` as a session id, so the
+/// command gets the review that any other `fx session` read gets.
+fn asksSessionInfo(words: []const command_lex.ArgvToken) bool {
+    if (!experiments.on(.child_cooperation)) return false;
+    if (words.len < 2 or words.len > 3 or
+        !std.mem.eql(u8, words[0].value, "session") or
+        !std.mem.eql(u8, words[1].value, "info"))
+    {
+        return false;
+    }
+    return words.len == 2 or std.mem.eql(u8, words[2].value, "--json");
+}
+
+/// `fx session status TEXT` with one TEXT that does not start with `-`: it
+/// sets the command's status line in the live session, which only shows it,
+/// and changes nothing else. A TEXT with an expansion, a glob, or a `(`
+/// failed above (`tokenHasDynamicShellSyntax`), so every shell passes the
+/// TEXT fx read. While the `child_cooperation` experiment is off, `fx
+/// session` reads `status` as a session id, so the command gets the review
+/// that any other `fx session` read gets.
+fn setsSessionStatus(words: []const command_lex.ArgvToken) bool {
+    if (!experiments.on(.child_cooperation)) return false;
+    if (words.len != 3 or
+        !std.mem.eql(u8, words[0].value, "session") or
+        !std.mem.eql(u8, words[1].value, "status"))
+    {
+        return false;
+    }
+    return !std.mem.startsWith(u8, words[2].value, "-");
+}
+
+/// A turn count that `fx session --tail` takes: a whole number from 1 to
+/// `session_tail_max_turns`.
+fn isTailCount(value: []const u8) bool {
+    if (!boundedDecimal(value, builtin_commands.session_tail_max_turns)) return false;
+    // Only digits are left, so a count of 0 is all zeros.
+    return std.mem.trimStart(u8, value, "0").len > 0;
 }
 
 // `^` and `#` are globs in zsh with `extendedglob`, which fx replays from the
 // user's startup files: `^x` matches every file not named `x`, and `x#`
-// matches any run of `x`, so a workspace file could supply the word.
+// matches any run of `x`, so a workspace file could supply the word. A word
+// that starts with an unquoted `#` also starts a comment in every shell.
 fn tokenHasDynamicShellSyntax(raw: []const u8) bool {
     for (raw) |byte| switch (byte) {
         '$', '`', '*', '?', '[', '~', '^', '#', '\n', '\r', ';', '(', ')', '{', '}' => return true,
@@ -173,7 +241,7 @@ fn reversibleGit(words: []const command_lex.ArgvToken) bool {
 /// prefix of a long option, so an option spelled any other way goes to
 /// review. That keeps out `--upload-pack`, which names a command for git to
 /// run, and the prune options, which delete remote-tracking branches.
-const reversible_git_fetch_flags = [_][]const u8{
+const reversible_git_fetch_flags = packed_words.pack(.{
     "--all",                    "--tags",               "-t",
     "--no-tags",                "-n",                   "--quiet",
     "-q",                       "--verbose",            "-v",
@@ -185,14 +253,14 @@ const reversible_git_fetch_flags = [_][]const u8{
     "--set-upstream",           "--refetch",            "--prefetch",
     "--ipv4",                   "-4",                   "--ipv6",
     "-6",                       "--recurse-submodules", "--no-recurse-submodules",
-};
+});
 
 /// Options that take a value, accepted only as `--name=value`. `--filter`
 /// is left out: it turns a full clone into a partial clone for good.
-const reversible_git_fetch_value_options = [_][]const u8{
+const reversible_git_fetch_value_options = packed_words.pack(.{
     "--depth=", "--deepen=",             "--shallow-since=", "--shallow-exclude=",
     "--jobs=",  "--recurse-submodules=",
-};
+});
 
 fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
     var options_ended = false;
@@ -215,7 +283,7 @@ fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
 /// Transports git runs itself, case-insensitively. git sends any other
 /// `<scheme>://` URL to a `git-remote-<scheme>` program, and `http` and
 /// `https` to the ones in its own exec path, which it searches before `PATH`.
-const builtin_git_url_schemes = [_][]const u8{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" };
+const builtin_git_url_schemes = packed_words.pack(.{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" });
 
 /// Whether git hands this repository to a remote helper it may find on
 /// `PATH`: `<helper>::<address>`, or a URL whose scheme is not a built-in
@@ -231,20 +299,12 @@ fn namesGitRemoteHelper(value: []const u8) bool {
     const rest = value[end..];
     if (std.mem.startsWith(u8, rest, "::")) return true;
     if (!std.mem.startsWith(u8, rest, "://")) return false;
-    for (builtin_git_url_schemes) |scheme| {
-        if (std.ascii.eqlIgnoreCase(value[0..end], scheme)) return false;
-    }
-    return true;
+    return !packed_words.containsIgnoreCase(&builtin_git_url_schemes, value[0..end]);
 }
 
 fn isReversibleGitFetchOption(value: []const u8) bool {
-    for (reversible_git_fetch_flags) |flag| {
-        if (std.mem.eql(u8, value, flag)) return true;
-    }
-    for (reversible_git_fetch_value_options) |prefix| {
-        if (std.mem.startsWith(u8, value, prefix)) return true;
-    }
-    return false;
+    return packed_words.contains(&reversible_git_fetch_flags, value) or
+        packed_words.startsWithAny(&reversible_git_fetch_value_options, value);
 }
 
 fn reversibleNpm(words: []const command_lex.ArgvToken) bool {
@@ -293,6 +353,16 @@ const PrintfPolicy = struct {
     executable: []const u8,
     format_language: PrintfFormatLanguage = .portable_literal_newline_percent_string,
 };
+
+test "an escaped blank at the end of a review-free command stays in its last word" {
+    // sh runs `which 'node '`, and fx reads the same words: a trim of the
+    // command's ends would leave a `\` that escapes nothing.
+    for ([_][]const u8{ "which node\\ ", "which node\\\t", "  which node\\  " }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    // A `\` at the very end still escapes nothing.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "which node\\", false));
+}
 
 test "known reversible auto commands exclude destructive and hidden effects" {
     for ([_][]const u8{
@@ -365,6 +435,8 @@ test "known reversible auto commands exclude destructive and hidden effects" {
         "git fetch ^nomatch .",
         "git fetch --prun#e",
         "npm install react@^18",
+        // Quoting does not help: the check reads the word as written.
+        "npm install 'react@^18'",
         "npm test x##",
         // The shell reads `2` as a file descriptor only when it is bare and
         // touches `>&`. Each of these passes `2` to git as an argument and
@@ -385,6 +457,127 @@ test "known reversible auto commands exclude destructive and hidden effects" {
         "npm run dev",
         true,
     ));
+}
+
+test "fx session current runs in auto mode without review, and no other fx command does" {
+    for ([_][]const u8{
+        "fx session current",
+        "fx session current --json",
+        "fx session current --tail 1",
+        "fx session current --tail 3",
+        "fx session current --tail=3 --json",
+        "fx session current --json --tail 1000",
+        // fx reads 01 as 1.
+        "fx session current --tail 01",
+        "fx session current --tail 3 --tail 5",
+        "fx session current 2>&1",
+        "git status && fx session current",
+    }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    for ([_][]const u8{
+        "fx",
+        "fx session",
+        "fx session last",
+        "fx session --id current",
+        "fx session fork current",
+        "fx session current extra",
+        "fx session current --tail",
+        "fx session current --tail x",
+        "fx session current --tail=",
+        "fx session current --tail 1001",
+        // fx refuses a tail of 0, so the form it would run is not this one.
+        "fx session current --tail 0",
+        "fx session current --tail=0",
+        "fx session current --tail 000 --json",
+        // fx checks every --tail it is given, so one it refuses is enough.
+        "fx session current --tail 3 --tail 0",
+        "fx session current --tail 3 --tail 1001",
+        "fx session current --tail +1",
+        "fx session current --tail -1",
+        "fx session current --tail=-1",
+        "fx session current --id x",
+        // An environment or a profile of another session is not the one the
+        // command runs in.
+        "FX_SESSION_ID=x fx session current",
+        "fx --fx-home /tmp/x session current",
+        "fx ask hi",
+        "\"$FX_BIN\" session current",
+        "./fx session current",
+        "fx session current > out.json",
+        "fx session current; rm -rf x",
+    }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    // A command run in the background is never review-free.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session current", true));
+}
+
+test "fx session info runs in auto mode without review only in its two forms, and gets a review while the child_cooperation experiment is off" {
+    for ([_][]const u8{ "fx session info", "fx session info --json", "git status && fx session info --json" }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    for ([_][]const u8{
+        "fx session info --json --json",
+        "fx session info extra",
+        "fx session info --tail 3",
+        "FX_MCP_CALL_TOKEN=x fx session info",
+        "FX_TOKEN=x fx session info",
+        "FX_SOCKET=/tmp/s fx session info",
+        "fx session info > out.json",
+        "fx session info; rm -rf x",
+    }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    // A command run in the background is never review-free.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session info", true));
+
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session info", false));
+}
+
+test "fx session status runs in auto mode without review only with one literal TEXT, and gets a review while the child_cooperation experiment is off" {
+    for ([_][]const u8{
+        "fx session status linking",
+        "fx session status 'linking 3/7'",
+        "fx session status \"112 passed, 3 failed\"",
+        "fx session status ''",
+        "git status && fx session status built",
+    }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    for ([_][]const u8{
+        "fx session status",
+        "fx session status a b",
+        "fx session status --json",
+        "fx session status -- -x",
+        "fx session status \"$(cat secret)\"",
+        "fx session status \"$HOME\"",
+        "fx session status `id`",
+        "fx session status *",
+        "fx session status '(3/7)'",
+        "FX_MCP_CALL_TOKEN=x fx session status hi",
+        "FX_TOKEN=x fx session status hi",
+        "fx session status hi > out.txt",
+        "fx session status hi; rm -rf x",
+    }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    // A command run in the background is never review-free.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session status hi", true));
+
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session status hi", false));
+}
+
+test "fx session current gets a review while the child_cooperation experiment is off" {
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    for ([_][]const u8{ "fx session current", "fx session current --json --tail 3" }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
 }
 
 const LsSymlinkSemantics = enum {
@@ -502,7 +695,7 @@ fn planWithGit(
         return .{ .approval_required = .unsupported_platform };
     }
 
-    const trimmed = std.mem.trim(u8, command, " \t\n");
+    const trimmed = std.mem.trim(u8, command, command_lex.whitespace);
     if (trimmed.len == 0) return .{ .approval_required = .unknown_command };
     if (trimmed.len > max_command_bytes) return .{ .approval_required = .unsupported_argument };
     if (validateShellShape(trimmed)) |reason| {
@@ -644,11 +837,7 @@ fn parseStage(
 
 fn isOperatorToken(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, "&&") or
-        std.mem.eql(u8, token.value, ";") or
+    return command_lex.isListOperator(token.value) or
         command_lex.redirection_kind(token.value) != null;
 }
 
@@ -686,6 +875,9 @@ fn planPrintf(
         return .{ .approval_required = .unsupported_argument };
     };
     if (words.len - 2 != conversions) return .{ .approval_required = .unsupported_argument };
+    for (words[2..]) |data| {
+        if (printfDataReadsAsOption(data)) return .{ .approval_required = .unsupported_argument };
+    }
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(alloc, policy.executable);
@@ -701,6 +893,17 @@ fn printfPolicy(target_os: std.Target.Os.Tag) PrintfPolicy {
         .macos, .linux => .{ .executable = "/usr/bin/printf" },
         else => unreachable,
     };
+}
+
+/// uutils printf, which is `/usr/bin/printf` on Ubuntu 26.04, reads a data
+/// argument of `--help`, `--version`, `--help=x`, or `--` as its own option,
+/// while the shell's printf prints it. GNU and BSD printf read no option
+/// after the format, and no printf reads a single-dash data argument as one.
+/// Every value read so far is a long option or the end of options, so any
+/// data that starts with `--` runs in the shell instead. Pinned by "planner
+/// refuses printf data that the binary reads as an option".
+fn printfDataReadsAsOption(data: []const u8) bool {
+    return std.mem.startsWith(u8, data, "--");
 }
 
 fn printfStringConversionCount(format: []const u8) ?usize {
@@ -1237,14 +1440,22 @@ fn expectArgv(expected: []const []const u8, actual: []const []const u8) !void {
     }
 }
 
+/// Appends `value` as one single-quoted shell word. Single quotes cannot be
+/// escaped inside single quotes, so each one closes the word, adds an escaped
+/// quote, and reopens it.
 fn appendShellSingleQuoted(
     list: *std.ArrayList(u8),
     alloc: std.mem.Allocator,
     value: []const u8,
 ) !void {
-    std.debug.assert(std.mem.findScalar(u8, value, '\'') == null);
     try list.append(alloc, '\'');
-    try list.appendSlice(alloc, value);
+    for (value) |byte| {
+        if (byte == '\'') {
+            try list.appendSlice(alloc, "'\\''");
+        } else {
+            try list.append(alloc, byte);
+        }
+    }
     try list.append(alloc, '\'');
 }
 
@@ -1262,6 +1473,21 @@ fn buildPrintfCommand(
         try appendShellSingleQuoted(&command, alloc, value);
     }
     return command.toOwnedSlice(alloc);
+}
+
+test "shell quoting writes a single quote as close, escaped quote, reopen" {
+    const cases = [_]struct { value: []const u8, expected: []const u8 }{
+        .{ .value = "it's", .expected = "printf '%s' 'it'\\''s'" },
+        .{ .value = "", .expected = "printf '%s' ''" },
+        .{ .value = "'''", .expected = "printf '%s' ''\\'''\\'''\\'''" },
+        .{ .value = "'x", .expected = "printf '%s' ''\\''x'" },
+        .{ .value = "x'", .expected = "printf '%s' 'x'\\'''" },
+    };
+    for (cases) |case| {
+        const command = try buildPrintfCommand(std.testing.allocator, "%s", &.{case.value});
+        defer std.testing.allocator.free(command);
+        try std.testing.expectEqualStrings(case.expected, command);
+    }
 }
 
 fn expectNativePrintfEquivalent(command: []const u8, target_os: std.Target.Os.Tag) !void {
@@ -1308,7 +1534,8 @@ test "planner admits the reviewed direct command matrix" {
         "printf 'hello\\n'",
         "printf x",
         "printf '%%'",
-        "printf '%s' '--help'",
+        "printf '%s' '-h'",
+        "printf '%s' '-V'",
         "printf '%s%s' one two",
         "printf '$(touch x)'",
         "pwd",
@@ -1416,6 +1643,10 @@ test "planner returns stable reasons for approval-bearing forms" {
         .{ .command = "printf '' x", .reason = .unsupported_argument },
         .{ .command = "printf --help", .reason = .unsupported_argument },
         .{ .command = "printf --", .reason = .unsupported_argument },
+        .{ .command = "printf -- x", .reason = .unsupported_argument },
+        .{ .command = "printf '%s' '--help'", .reason = .unsupported_argument },
+        .{ .command = "printf '%s' '--version'", .reason = .unsupported_argument },
+        .{ .command = "printf '%s' '--'", .reason = .unsupported_argument },
         .{ .command = "printf %q x", .reason = .unsupported_argument },
         .{ .command = "printf %b '\\x41'", .reason = .unsupported_argument },
         .{ .command = "printf %d 1.5", .reason = .unsupported_argument },
@@ -1696,6 +1927,9 @@ test "planner generated printf grammar accepts only exact productions and data c
     const data_classes = [_][]const u8{
         "",
         "-leading",
+        "-h",
+        "-V",
+        "-",
         "100%",
         "\\x41",
         "printable ASCII",
@@ -1788,6 +2022,37 @@ test "planner preserves accepted printf argv exactly" {
     try std.testing.expectEqualStrings("caf\u{00e9}", argv[3]);
 }
 
+test "planner refuses printf data that the binary reads as an option" {
+    const alloc = std.testing.allocator;
+    // uutils printf 0.10.0 reads the first five as options after the format.
+    // The rest share the `--` prefix of every long option.
+    const option_like = [_][]const u8{
+        "--help",
+        "--version",
+        "--help=x",
+        "--version=1",
+        "--",
+        "--he",
+        "--x",
+        "---",
+    };
+    for ([_]std.Target.Os.Tag{ .macos, .linux }) |target_os| {
+        for (option_like) |data| {
+            for ([_][]const u8{ "%s", "prefix:%s" }) |format| {
+                const command = try buildPrintfCommand(alloc, format, &.{data});
+                defer alloc.free(command);
+                try expectApproval(command, false, target_os, .unsupported_argument);
+            }
+            const first = try buildPrintfCommand(alloc, "%s:%s", &.{ data, "x" });
+            defer alloc.free(first);
+            try expectApproval(first, false, target_os, .unsupported_argument);
+            const later = try buildPrintfCommand(alloc, "%s:%s", &.{ "x", data });
+            defer alloc.free(later);
+            try expectApproval(later, false, target_os, .unsupported_argument);
+        }
+    }
+}
+
 test "planner native printf forms match shell-visible execution" {
     const builtin = @import("builtin");
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
@@ -1796,7 +2061,10 @@ test "planner native printf forms match shell-visible execution" {
         "printf x",
         "printf 'hello\\n'",
         "printf '%%'",
-        "printf '%s' '--help'",
+        "printf '%s' '-h'",
+        "printf '%s' '-V'",
+        "printf '%s' '-'",
+        "printf '%s%s' '-x' '-h'",
         "printf '%s%s' one two",
         "printf '%s' 'caf\u{00e9}'",
     };
@@ -1813,6 +2081,9 @@ test "planner generated native printf matrix matches shell bytes status and stde
     const data_classes = [_][]const u8{
         "",
         "-leading",
+        "-h",
+        "-V",
+        "-",
         "100%",
         "\\x41",
         "printable ASCII",
@@ -1988,6 +2259,7 @@ test "planner bounds ls operands at sixty four" {
 const parity_programs = [_][]const u8{
     "printf", "pwd",  "ls",    "wc",  "cat", "head", "tail", "grep",
     "git",    "node", "which", "npm", "bun", "pnpm", "yarn", "zig",
+    "fx",
 };
 
 /// Builtins that a function can replace in every shell here, including bash
@@ -2084,7 +2356,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     var expectations: std.ArrayList(ParityExpectation) = .empty;
     if (try knownReversibleAutoCommand(arena, command, false)) {
         // Splits the way `knownReversibleAutoCommand` does.
-        const argv = try command_lex.tokenize_argv(arena, std.mem.trim(u8, command, " \t"));
+        const argv = try command_lex.tokenize_argv(arena, command);
         var stages: std.ArrayList([]const []const u8) = .empty;
         var start: usize = 0;
         for (0..argv.tokens.len + 1) |index| {
@@ -2097,7 +2369,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
     if (admission == .direct_read_only) {
         // Splits the way `planWithGit` does: one stage per pipeline segment.
-        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, " \t\n"));
+        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, command_lex.whitespace));
         var stages: std.ArrayList([]const []const u8) = .empty;
         for (segments) |segment| {
             const argv = try command_lex.tokenize_argv(arena, segment.text);
@@ -2149,12 +2421,29 @@ fn parityShellPath(shell: ParityShell) !?[]const u8 {
         std.Io.Dir.accessAbsolute(std.testing.io, path, .{}) catch continue;
         return path;
     }
-    if (try std.testing.environ.contains(std.testing.allocator, "FX_TEST_SHELL_PARITY_ALL_SHELLS")) {
+    var environ = try std.process.Environ.createMap(std.testing.environ, std.testing.allocator);
+    defer environ.deinit();
+    if (missingShellFails(environ.get("FX_TEST_SHELL_PARITY_ALL_SHELLS"))) {
         // The failure output names the path where the shell was expected.
         std.testing.expectEqualStrings(shell.paths[0], "") catch {};
         return error.TestShellParityShellMissing;
     }
     return null;
+}
+
+/// Whether `raw`, the value of `FX_TEST_SHELL_PARITY_ALL_SHELLS`, makes a
+/// missing shell fail the check instead of skipping it. Only an on value such
+/// as `1` turns it on.
+fn missingShellFails(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
+test "only an on value fails a missing parity shell" {
+    try std.testing.expect(!missingShellFails(null));
+    try std.testing.expect(!missingShellFails("0"));
+    try std.testing.expect(!missingShellFails(""));
+    try std.testing.expect(!missingShellFails("false"));
+    try std.testing.expect(missingShellFails("1"));
 }
 
 fn runParityShell(
@@ -2348,6 +2637,9 @@ const parity_review_free_commands = [_][]const u8{
     "npm -v",
     "which node",
     "which node npm bun",
+    // An escaped blank at the end is part of the last word.
+    "which node\\ ",
+    "which node\\\t",
     "git status",
     "git status --short --branch",
     "git remote -v",
@@ -2406,6 +2698,16 @@ const parity_review_free_commands = [_][]const u8{
     "ls | wc -l",
     "printf x | cat",
     "git log -n 5 | head -n 3",
+    "fx session current",
+    "fx session current --json",
+    "fx session current --tail 3",
+    "fx session current --tail=3 --json",
+    "fx session info",
+    "fx session info --json",
+    "fx session status linking",
+    "fx session status 'linking 3/7'",
+    "fx session status \"112 passed, 3 failed\"",
+    "fx session status ''",
 };
 
 /// Near misses that fx may or may not run without review. When it does,
@@ -2471,11 +2773,11 @@ test "shell parity: fx runs every review-free command form as sh, dash, bash, an
 /// Program words that start a generated stage, weighted toward commands fx
 /// runs without review.
 const parity_stage_starts = [_][]const u8{
-    "node -v",  "which",   "git status",   "git remote -v", "git worktree list", "git fetch",
-    "git diff", "git log", "npm install",  "npm test",      "npm run",           "npm ci",
-    "bun test", "bun run", "pnpm install", "pnpm run",      "yarn run",          "zig build",
-    "pwd",      "ls",      "wc -l",        "cat",           "head -n 3",         "tail",
-    "grep",     "printf",
+    "node -v",  "which",   "git status",         "git remote -v", "git worktree list", "git fetch",
+    "git diff", "git log", "npm install",        "npm test",      "npm run",           "npm ci",
+    "bun test", "bun run", "pnpm install",       "pnpm run",      "yarn run",          "zig build",
+    "pwd",      "ls",      "wc -l",              "cat",           "head -n 3",         "tail",
+    "grep",     "printf",  "fx session current",
 };
 
 /// Pieces of generated words. None contains `/` or a builtin's name, so a
@@ -2488,7 +2790,8 @@ const parity_fragments = [_][]const u8{
     "<",       ">>",    "2>",     ";",     "$x",    "${x}", "`x`",  "$(x)",
     "*",       "?",     "[a]",    "~",     "{a,b}", "(x)",  "!",    "!x",
     "%",       "^",     ",",      ":",     "@",     "+",    "\t",   "\u{e9}",
-    "\u{a0}",  "\x1b",  "\\&\\&", "\\&",   "^x",    "x#",   "x##",
+    "\u{a0}",  "\x1b",  "\\&\\&", "\\&",   "^x",    "x#",   "x##",  "--json",
+    "--tail=", "3",     "--tail",
 };
 
 fn writeParityCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {

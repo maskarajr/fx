@@ -10,8 +10,11 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const git_config = @import("git_config.zig");
 const layout = @import("layout.zig");
 const scan_mod = @import("scan.zig");
+const sources_mod = @import("sources.zig");
 const snapshot_mod = @import("snapshot.zig");
 const tree_mod = @import("tree.zig");
+const bounded_read = @import("bounded_read.zig");
+const ignore = @import("ignore.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,16 +22,22 @@ pub const Kind = scan_mod.Kind;
 pub const Entry = scan_mod.Entry;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
+pub const ImmediateOptions = scan_mod.ImmediateOptions;
+pub const ImmediateFiles = scan_mod.ImmediateFiles;
 pub const default_skipped_names = scan_mod.default_skipped_names;
 /// The environment variables that locate git config. A saved listing is valid
 /// only under the values it was built with.
 pub const config_environment_names = git_config.environment_names;
+/// git's own reading of a config boolean: null (a key with no `=`) is true,
+/// any non-zero integer is true, and a value git rejects is null.
+pub const parseConfigBool = git_config.parseBool;
 
 /// Lists the files and folders under the absolute `root`: inside a git
 /// repository exactly what git shows, elsewhere everything except `.gitignore`
 /// matches and `options.skipped_names`. See `scan.zig` for the rules. `alloc`
 /// must be safe to use from several threads.
 pub const scan = scan_mod.scan;
+pub const listImmediateFiles = scan_mod.listImmediateFiles;
 
 pub const Tree = tree_mod.Tree;
 pub const FolderStamp = tree_mod.FolderStamp;
@@ -46,7 +55,7 @@ pub const loadSnapshot = snapshot_mod.load;
 /// Saves trees atomically to the absolute path; an all-empty save deletes it.
 pub const saveSnapshot = snapshot_mod.save;
 
-pub const RepoFilters = struct {
+const RepoFilters = struct {
     /// Absolute git directory of the repository containing the root, found
     /// the way git discovers one, or null outside a repository.
     git_dir: ?[]const u8,
@@ -61,7 +70,49 @@ pub const RepoFilters = struct {
     }
 };
 
-pub const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
+/// The two ignore sources outside the tree that a remote run copies into the sandbox (V5),
+/// as bytes. `excludes_file` is what `core.excludesFile` names, and `info_exclude` is the
+/// common git directory's `info/exclude`. A source that cannot be read, or config the
+/// indexer cannot load, sets `unavailable`.
+pub const IgnoreFiles = struct {
+    excludes_file: ?[]const u8 = null,
+    info_exclude: ?[]const u8 = null,
+    unavailable: bool = false,
+};
+
+/// Reads the excludes sources the way the scan reads them: through the same layout, config
+/// and settings, with the same follow rule for `core.excludesFile`. Read only. The bytes
+/// belong to `arena`.
+pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error!IgnoreFiles {
+    const found = (layout.discover(arena, workspace_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidGitFile => return .{ .unavailable = true },
+    }) orelse return .{};
+    const context = try git_config.Context.fromEnvironment(arena, found);
+    const loaded = try git_config.loadAll(arena, &context);
+    const settings = try git_config.ignoreSettings(arena, loaded, &context);
+    var result: IgnoreFiles = .{ .unavailable = loaded.unavailable.len > 0 or settings.invalid.len > 0 };
+    if (settings.excludes_file) |path| {
+        const outcome = if (settings.excludes_file_follows_symlinks)
+            try bounded_read.readUserAbsolute(arena, path, ignore.max_pattern_file_bytes)
+        else
+            try bounded_read.readAbsolute(arena, path, ignore.max_pattern_file_bytes);
+        switch (outcome) {
+            .content => |content| result.excludes_file = content,
+            .missing => {},
+            .unavailable => result.unavailable = true,
+        }
+    }
+    const info_exclude = try sources_mod.infoExcludePath(arena, found.common_dir);
+    switch (try bounded_read.readAbsolute(arena, info_exclude, ignore.max_pattern_file_bytes)) {
+        .content => |content| result.info_exclude = content,
+        .missing => {},
+        .unavailable => result.unavailable = true,
+    }
+    return result;
+}
+
+const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
 
 /// Finds the repository containing the absolute `workspace_root` and every
 /// filter driver its own config defines: `config`, `config.worktree` and the
@@ -85,8 +136,10 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
     const context = try git_config.Context.fromEnvironment(arena, found);
     const loaded = try git_config.loadRepositoryEveryInclude(arena, &context);
     if (loaded.unavailable.len > 0) {
-        for (loaded.unavailable) |source| {
-            debug_trace.logf("indexer", "filter names unavailable reason={s} path={s}", .{ source.reason, source.path });
+        if (debug_trace.isScopeEnabled("indexer")) {
+            for (loaded.unavailable) |source| {
+                debug_trace.logf("indexer", "filter names unavailable reason={s} path={s}", .{ source.reason, source.path });
+            }
         }
         return error.RepoConfigUnavailable;
     }

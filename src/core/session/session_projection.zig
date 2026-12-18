@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
 const session_event = @import("session_event.zig");
@@ -8,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const manifest_max_bytes: usize = 64 * 1024;
-pub const checkpoint_max_bytes: usize = 32 * 1024 * 1024;
+const checkpoint_max_bytes: usize = 32 * 1024 * 1024;
 pub const Digest = [Sha256.digest_length]u8;
 
 pub const Manifest = struct {
@@ -262,9 +263,8 @@ fn decodeCheckpointImpl(alloc: Allocator, bytes: []const u8) !Checkpoint {
 
     var state_json: std.Io.Writer.Allocating = .init(alloc);
     defer state_json.deinit();
-    try std.json.Stringify.value(
+    try text_utils.writeJsonCompact(
         root.get("state") orelse return error.InvalidCheckpoint,
-        .{},
         &state_json.writer,
     );
     var state_source = std.Io.Reader.fixed(state_json.written());
@@ -287,7 +287,7 @@ fn decodeCheckpointImpl(alloc: Allocator, bytes: []const u8) !Checkpoint {
     return checkpoint;
 }
 
-pub fn validateCheckpointReference(
+fn validateCheckpointReference(
     manifest: Manifest,
     checkpoint_bytes: []const u8,
     checkpoint: Checkpoint,
@@ -469,7 +469,7 @@ fn writeHexString(writer: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 fn writeJsonString(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try std.json.Stringify.value(bytes, .{}, writer);
+    try text_utils.writeJsonCompact(bytes, writer);
 }
 
 test "checkpoint decode semantic validation failure frees owned fields once" {

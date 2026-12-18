@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -14,14 +15,19 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { rootSessionIds } from "./saved-sessions";
 import {
+  buildChannel,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
+  startDynamicFakeGateway,
   startFakeGateway,
   terminalFixtureShell,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
+import { execFxSync } from "./fx-spawn";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 
 const TIMEOUT = 30_000;
 const sessions: TmuxSession[] = [];
@@ -36,6 +42,7 @@ afterEach(async () => {
 
 function createFixture(prefix: string) {
   const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const tracePath = join(root, "trace.log");
@@ -53,7 +60,6 @@ function createFixture(prefix: string) {
   );
   writeFileSync(tracePath, "");
   writeFileSync(stderrPath, "");
-  roots.push(root);
   return {
     root,
     home,
@@ -63,10 +69,19 @@ function createFixture(prefix: string) {
   };
 }
 
+/// Turns on `experimental.child_cooperation`, which gives each command its
+/// session in FX_SESSION_ID and the outer chat in FX_PARENT_SESSION_ID.
+function enableChildCooperation(home: string) {
+  const path = join(home, ".fx", "settings.json");
+  const settings = JSON.parse(readFileSync(path, "utf8"));
+  settings.experimental = { ...settings.experimental, child_cooperation: true };
+  writeFileSync(path, JSON.stringify(settings) + "\n");
+}
+
 async function launch(
   fixture: ReturnType<typeof createFixture>,
   gateway: ReturnType<typeof startFakeGateway>,
-  cmd = FX_BIN,
+  cmd = shellQuote(FX_BIN),
 ) {
   const session = await TmuxSession.create({
     isolated: true,
@@ -182,18 +197,9 @@ function askEnv(
   };
 }
 
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Pids of processes whose command line contains `fragment`. */
 function processesMatching(fragment: string, options: { exact?: boolean } = {}): number[] {
-  const listing = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const listing = execFileSync("ps", ["-ww", "-axo", "pid=,command="], { encoding: "utf8", timeout: 10_000 });
   return listing.split("\n").flatMap((line) => {
     const match = line.trim().match(/^(\d+)\s+(.*)$/);
     if (!match) return [];
@@ -225,10 +231,15 @@ function terminalRecord(home: string, sessionId: string): Record<string, unknown
   return record;
 }
 
+/** The shell pid a record holds, or null while its terminal is still starting. */
+function pidOf(record: Record<string, unknown>): number | null {
+  const pid = Number(record.pid);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
 /** The shell pid in a terminal record, or null before its launcher reports it. */
 function recordedPid(home: string, sessionId: string): number | null {
-  const pid = Number(terminalRecord(home, sessionId).pid);
-  return Number.isInteger(pid) && pid > 0 ? pid : null;
+  return pidOf(terminalRecord(home, sessionId));
 }
 
 /** A running handle can return before the launcher records the shell pid. */
@@ -246,15 +257,6 @@ function ttyRun(id: string, command: string, extra: Record<string, unknown> = {}
   return fakeGatewayToolCall(id, "shell", {
     request: { action: "run", command, profile: "clean", tty: true, ...extra },
   });
-}
-
-async function waitForFile(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
-  }
-  throw new Error(`Timed out waiting for ${path}`);
 }
 
 test.skipIf(!tmuxAvailable())(
@@ -311,14 +313,195 @@ test.skipIf(!tmuxAvailable())(
     expect(interactResult).toContain('\\"state\\":\\"completed\\"');
     expect(interactResult).toContain("CAPTURED_DONE");
     const scrollback = await active.captureFullScrollback();
-    expect(scrollback).toContain("Ran sleep 2; printf CAPTURED_DONE");
-    expect(scrollback).toContain("Observed sleep 2; printf CAPTURED_DONE");
+    // The run returned before the command ended, and its session's input
+    // joins its row, which shows the launch command's steps in short form
+    // with the session's latest state.
+    // The check found the command ended, so the row says it ran.
+    expect(scrollback).toContain("● Ran sleep, printf · 2 calls");
+    expect(scrollback).not.toContain("Observed sleep, printf");
+    expect(scrollback).not.toContain("Still running sleep, printf");
     expect(scrollback).not.toContain(`Observed session ${sessionId}`);
+    expect(scrollback).not.toContain(`Ran session ${sessionId}`);
     expect(scrollback).not.toContain("Using terminal");
     expect(scrollback).not.toContain("Used terminal");
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
   },
   TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a command check row keeps one verb while its command runs and after a resume",
+  async () => {
+    const fixture = createFixture("fx-shell-check-verb-");
+    // A here-document whose body has an apostrophe: folded onto one line, as
+    // the check's display holds it, the body no longer lexes.
+    const command = [
+      "python3 - <<'EOF'",
+      "import time",
+      "note = '''it's still running'''",
+      "time.sleep(60)",
+      "EOF",
+    ].join("\n");
+    let sessionId = "";
+    let releaseFinal: () => void = () => {};
+    const finalHeld = new Promise<void>((resolve) => {
+      releaseFinal = resolve;
+    });
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("shell_check_run", "shell", {
+        request: { action: "run", command, profile: "clean", yield_time_ms: 0 },
+      }),
+      (body) => {
+        sessionId = findSessionId(JSON.parse(body)) ?? "";
+        if (!sessionId) return new Response("missing session id", { status: 500 });
+        return fakeGatewayToolCall("shell_check_wait", "shell", {
+          request: { action: "interact", session_id: sessionId, yield_time_ms: 200 },
+        });
+      },
+      async () => {
+        await finalHeld;
+        return fakeGatewayFinalText("CHECK_VERB_DONE");
+      },
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      isolated: true,
+      cmd: "/bin/sh -i",
+      cwd: fixture.workspace,
+      env: {
+        HOME: fixture.home,
+        SHELL: terminalFixtureShell(),
+        AI_GATEWAY_API_KEY: "fake-shell-tool-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        PS1: "CHECK_SHELL> ",
+      },
+      width: 100,
+      height: 36,
+    });
+    sessions.push(session);
+    const row = async (prefix: string) =>
+      (await session.capturePaneGrid()).map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
+    await session.waitForText("CHECK_SHELL>", TIMEOUT);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}; echo "CHECK_EXIT=$?"`);
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("Start the script and check on it.");
+
+    // The check came back while the command runs on, and the turn goes on:
+    // the row still waits, and names the command by its short form. The
+    // third model request starts only after the check came back.
+    const deadline = Date.now() + TIMEOUT;
+    while (gateway.requests.length < 3 && Date.now() < deadline) await Bun.sleep(25);
+    expect(gateway.requests).toHaveLength(3);
+    expect(toolResultEnvelope(gateway.requests[2]!.body, "shell_check_wait")).toContain('\\"state\\":\\"running\\"');
+    await session.waitForText("● Waiting for python3 · 2 calls", TIMEOUT);
+    expect(await row("● Waiting for ")).toBe("● Waiting for python3 · 2 calls");
+    const running = (await session.capturePaneGrid()).join("\n");
+    expect(running).not.toContain("Observed");
+    expect(running).not.toContain("<<'EOF'");
+
+    // The turn ends with the command still running.
+    releaseFinal();
+    await session.waitForReplyAndTurnEnd("CHECK_VERB_DONE", TIMEOUT);
+    await session.waitForText("● Waited for python3 · 2 calls", TIMEOUT);
+    await session.sendText("/quit");
+    // The prompt is on screen from the launch line, and that line shows `"CHECK_EXIT=$?"` from the start, so only the
+    // shell's line with a number shows that fx has exited.
+    const checkExit = /CHECK_EXIT=(\d+)/;
+    expect((await session.waitForText(checkExit, TIMEOUT)).match(checkExit)?.[1]).toBe("0");
+
+    // The resumed row says the same.
+    const fxSessionIds = rootSessionIds(fixture.home);
+    expect(fxSessionIds).toHaveLength(1);
+    await session.sendText(`clear; ${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
+    await session.waitForText("session resumed", TIMEOUT);
+    await session.waitForStableComposer(TIMEOUT);
+    expect(await row("● Waited for ")).toBe("● Waited for python3 · 2 calls");
+    expect((await session.capturePaneGrid()).join("\n")).not.toContain("Observed");
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a command check row stays on Ran in every frame while the model checks the ended command again",
+  async () => {
+    const fixture = createFixture("fx-shell-recheck-");
+    const tapePath = join(fixture.root, "recheck.fxtape");
+    const rechecks = 200;
+    let sessionId = "";
+    const check = (id: string, wait: number) => (body: string) => {
+      sessionId = sessionId || (findSessionId(JSON.parse(body)) ?? "");
+      if (!sessionId) return new Response("missing session id", { status: 500 });
+      return fakeGatewayToolCall(id, "shell", {
+        request: { action: "interact", session_id: sessionId, yield_time_ms: wait },
+      });
+    };
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("shell_recheck_run", "shell", {
+        request: { action: "run", command: "sleep 1; printf done", profile: "clean", yield_time_ms: 0 },
+      }),
+      // The first check waits until the command ends; each later check
+      // finds it ended at once.
+      check("shell_recheck_end", 10_000),
+      ...Array.from({ length: rechecks }, (_, index) => check(`shell_recheck_${index}`, 1_000)),
+      fakeGatewayFinalText("RECHECK_DONE"),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      isolated: true,
+      cwd: fixture.workspace,
+      env: {
+        HOME: fixture.home,
+        SHELL: terminalFixtureShell(),
+        AI_GATEWAY_API_KEY: "fake-shell-tool-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_RECORD: tapePath,
+      },
+      width: 100,
+      height: 36,
+      stderrPath: fixture.stderrPath,
+    });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run the command and keep checking it.");
+    await session.waitForText("RECHECK_DONE", TIMEOUT);
+    expect(gateway.requests).toHaveLength(rechecks + 3);
+    expect(toolResultEnvelope(gateway.requests[2]!.body, "shell_recheck_end")).toContain('\\"state\\":\\"completed\\"');
+    await session.waitForText(`● Ran sleep, printf · ${rechecks + 2} calls ✓`, TIMEOUT);
+
+    // Every frame the terminal drew: once the row says the command ran, it
+    // never says it waits for it again while a later check runs.
+    const replay = execFxSync(["replay", tapePath, "--frames"], {
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    const sessionRows = replay
+      .split(/^--- frame \d+ .*---$/m)
+      .slice(1)
+      .map((frame) =>
+        frame
+          .split("\n")
+          .filter((line) => line.startsWith("|"))
+          .map((line) => line.slice(1).replace(/\|$/, "").trimEnd())
+          .find((line) => line.includes("sleep, printf"))
+      )
+      .filter((line): line is string => line !== undefined);
+    const firstRan = sessionRows.findIndex((line) => line.startsWith("● Ran sleep, printf"));
+    expect(firstRan).toBeGreaterThanOrEqual(0);
+    expect(sessionRows.slice(firstRan).filter((line) => !/^● Ran sleep, printf · \d+ calls ✓$/.test(line))).toEqual([]);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+  },
+  TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(
@@ -356,7 +539,7 @@ test.skipIf(!tmuxAvailable())(
 
     await active.sendText("Start the command and return control while it remains active.");
     await active.sendKeys("Enter");
-    await active.waitForText("PHASE_ONE_READY", TIMEOUT);
+    await active.waitForReplyAndTurnEnd("PHASE_ONE_READY", TIMEOUT);
     expect(sessionId.length).toBeGreaterThan(0);
     expect(toolResultEnvelope(
       gateway.requests[1]!.body,
@@ -367,7 +550,7 @@ test.skipIf(!tmuxAvailable())(
     await active.sendKeys("Enter");
     await active.waitForText("PHASE_TWO_READY", TIMEOUT);
     const scrollback = await active.captureFullScrollback();
-    expect(scrollback).toContain("Stopped printf HANDOFF_READY; sleep 30");
+    expect(scrollback).toContain("Stopped printf, sleep");
     expect(scrollback).not.toContain(`Stopped session ${sessionId}`);
     expect(toolResultEnvelope(
       gateway.requests[3]!.body,
@@ -383,19 +566,35 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = createFixture("fx-shell-force-stop-");
     const pidPath = join(fixture.workspace, "stubborn.pid");
+    // The redirect creates the file empty before printf writes, so the pid
+    // goes to a temporary file named for this shell that a rename puts in
+    // place whole.
+    const pidTempPath = `${pidPath}.$$.tmp`;
+    // The wait for the command's start ends well inside the test's own
+    // limit, so a start that never comes fails here, with the folder's
+    // files, instead of at the test's limit. The gateway's reply
+    // and the test both wait on this one wait.
+    const startWaitMs = 20_000;
+    const stubbornStarted = waitForPath(pidPath, startWaitMs);
+    stubbornStarted.catch(() => {});
     let sessionId = "";
     const gateway = startFakeGateway([
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
         request: {
           action: "run",
-          command: `printf '%s' "$$" > ${JSON.stringify(pidPath)}; trap '' TERM; while :; do sleep 1; done`,
+          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidTempPath)} && mv ${JSON.stringify(pidTempPath)} ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
           profile: "clean",
           yield_time_ms: 0,
         },
       }),
-      (body) => {
+      async (body) => {
         sessionId = findSessionId(JSON.parse(body)) ?? "";
         if (!sessionId) return new Response("missing session id", { status: 500 });
+        // The run returns before its shell starts. Stop only once the shell
+        // ignores TERM, so the stop must force it; a stop before the start is
+        // "a force stop that lands before its command starts reports it
+        // stopped" in src/core/execution/managed_execution.zig.
+        await stubbornStarted;
         return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
           request: {
             action: "stop",
@@ -417,6 +616,7 @@ test.skipIf(!tmuxAvailable())(
     const active = await launch(fixture, gateway);
     await active.sendText("Force-stop the stubborn command, then run the follow-up command.");
     await active.sendKeys("Enter");
+    await stubbornStarted;
     await active.waitForText("SHELL_FORCE_STOP_OK", TIMEOUT);
 
     expect(sessionId.length).toBeGreaterThan(0);
@@ -430,19 +630,11 @@ test.skipIf(!tmuxAvailable())(
       gateway.requests[3]!.body,
       "shell_after_stop",
     )).toContain("AFTER_STOP");
-    await waitForFile(pidPath);
     const pid = Number(readFileSync(pidPath, "utf8"));
     expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     const deadline = Date.now() + 3_000;
-    while (Date.now() < deadline) {
-      try {
-        process.kill(pid, 0);
-      } catch {
-        break;
-      }
-      await Bun.sleep(25);
-    }
-    expect(() => process.kill(pid, 0)).toThrow();
+    while (Date.now() < deadline && processAlive(pid)) await Bun.sleep(25);
+    expect(processAlive(pid)).toBe(false);
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
   },
   TIMEOUT,
@@ -458,7 +650,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf first > ${JSON.stringify(firstMarker)}; sleep 30`,
+          command: `printf first > ${JSON.stringify(`${firstMarker}.tmp`)} && mv ${JSON.stringify(`${firstMarker}.tmp`)} ${JSON.stringify(firstMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -467,7 +659,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf second > ${JSON.stringify(secondMarker)}; sleep 30`,
+          command: `printf second > ${JSON.stringify(`${secondMarker}.tmp`)} && mv ${JSON.stringify(`${secondMarker}.tmp`)} ${JSON.stringify(secondMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -479,17 +671,17 @@ test.skipIf(!tmuxAvailable())(
 
     await active.sendText("Run the first captured command.");
     await active.sendKeys("Enter");
-    await active.waitForText("FIRST_REUSED_CALL_DONE", TIMEOUT);
+    await active.waitForReplyAndTurnEnd("FIRST_REUSED_CALL_DONE", TIMEOUT);
     await active.sendText("Run the second captured command.");
     await active.sendKeys("Enter");
-    await active.waitForText("SECOND_REUSED_CALL_DONE", TIMEOUT);
+    await active.waitForReplyAndTurnEnd("SECOND_REUSED_CALL_DONE", TIMEOUT);
 
     const firstSessionId = findSessionId(JSON.parse(gateway.requests[1]!.body));
     const secondSessionId = findSessionId(JSON.parse(gateway.requests[3]!.body));
     expect(firstSessionId).not.toBeNull();
     expect(secondSessionId).not.toBeNull();
     expect(firstSessionId).not.toBe(secondSessionId);
-    await Promise.all([waitForFile(firstMarker), waitForFile(secondMarker)]);
+    await Promise.all([waitForPath(firstMarker, TIMEOUT), waitForPath(secondMarker, TIMEOUT)]);
     expect(readFileSync(firstMarker, "utf8")).toBe("first");
     expect(readFileSync(secondMarker, "utf8")).toBe("second");
 
@@ -678,7 +870,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForText("WIDTH_FLOW_DONE", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("WIDTH_FLOW_DONE", TIMEOUT);
     await Bun.sleep(300);
 
     // The 126-column activity cap used to freeze these phrases with trailing
@@ -687,16 +879,18 @@ test.skipIf(!tmuxAvailable())(
     const grid = await session.capturePaneGrid();
     const row = (prefix: string) =>
       grid.map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
-    expect(row("├ Ran ")).toBe(`├ Ran ${launchCommand}`);
-    expect(row("├ Observed ")).toBe(`├ Observed ${launchCommand}`);
-    expect(row("└ Stopped ")).toBe(`└ Stopped ${launchCommand}`);
+    // The run, the session's input, and its stop share one row with its
+    // latest state, so the row is the group's line.
+    expect(row("● Stopped ")).toBe("● Stopped echo, sleep · 3 calls ✓");
+    expect(row("├ Still running ")).toBeUndefined();
+    expect(row("├ Observed ")).toBeUndefined();
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
   },
   TIMEOUT,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "Ctrl-O shows session launch commands in full while the main view trails them",
+  "Ctrl-O shows session launch commands in full while the main view shortens them",
   async () => {
     const fixture = createFixture("fx-shell-full-transcript-width-");
     const words = Array.from({ length: 30 }, (_, index) => `word${index}`).join(" ");
@@ -749,28 +943,29 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForText("FULL_WIDTH_FLOW_DONE", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("FULL_WIDTH_FLOW_DONE", TIMEOUT);
     await Bun.sleep(300);
 
-    // The main view keeps each row on one line and trails what does not fit.
+    // The main view shows the launch command's steps in short form. The
+    // run, the session's input, and its stop share one row, whose note stays.
     const mainRows = (await session.capturePaneGrid()).map((line) => line.trimEnd());
-    const mainObserved = mainRows.find((line) => line.startsWith("├ Observed "));
-    expect(mainObserved).toBeDefined();
-    expect(mainObserved).toEndWith("…");
+    const mainSession = mainRows.find((line) => line.startsWith("● Stopped "));
+    expect(mainSession).toBe("● Stopped echo, sleep · 3 calls ✓");
     expect(mainRows.join("\n")).not.toContain("FULL_LAUNCH_TAIL");
 
     // `interact` carries no command argument, so the Observed heading is the
-    // only place Ctrl-O can show the launch command. It must wrap under the
-    // tree rail instead of trailing. Heading continuations start "│ word";
-    // detail rows start "│  key: value".
+    // only place Ctrl-O can show the launch command. It must wrap instead of
+    // trailing. The heading opens with the tool's mark and ends at a blank
+    // row, an argument row ("    key: value") or the tool's time
+    // ("    12:00:00").
     const fullObservedHeading = (grid: string[]) => {
       const rows = grid.map((line) => line.trimEnd());
-      const start = rows.findIndex((line) => line.startsWith("├ Observed "));
+      const start = rows.findIndex((line) => line.startsWith("● Observed "));
       if (start < 0) return null;
-      const parts = [rows[start]!.slice("├ ".length)];
+      const parts = [rows[start]!.slice("● ".length).trim()];
       for (const line of rows.slice(start + 1)) {
-        if (!line.startsWith("│ ") || line.startsWith("│  ")) break;
-        parts.push(line.slice("│ ".length));
+        if (line.trim() === "" || /^ {4}[a-z_]+: /.test(line) || /^ {4}\d{2}:\d{2}:\d{2}\b/.test(line)) break;
+        parts.push(line.trim());
       }
       return parts.join(" ");
     };
@@ -785,23 +980,23 @@ test.skipIf(!tmuxAvailable())(
       return grid;
     };
     await session.sendKeys("C-o");
-    await session.waitForText("full detail · ctrl+o close", TIMEOUT);
+    await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
     let grid = await settledFullGrid();
-    expect(fullObservedHeading(grid)).toBe(expectedHeading);
+    expect(fullObservedHeading(grid), grid.join("\n")).toBe(expectedHeading);
     expect(grid.join("\n")).toContain("action: interact");
     expect(grid.join("\n")).not.toContain("…");
 
     await session.resizeWindow(60, 72);
     grid = await settledFullGrid();
-    expect(fullObservedHeading(grid)).toBe(expectedHeading);
+    expect(fullObservedHeading(grid), grid.join("\n")).toBe(expectedHeading);
     expect(grid.join("\n")).not.toContain("…");
 
     // Closing Ctrl-O returns to the trailing main view and leaks none of the
     // full-detail rows into scrollback.
     await session.sendKeys("C-o");
-    await session.waitForPane((pane) => !pane.includes("full detail · ctrl+o close"), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
     const scrollback = await session.captureFullScrollback();
-    expect(scrollback).toContain("├ Observed echo word0");
+    expect(scrollback).toContain("● Stopped echo, sleep · 3 calls ✓");
     expect(scrollback).not.toContain("FULL_LAUNCH_TAIL");
     expect(scrollback).not.toContain("action: interact");
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -864,17 +1059,20 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(session);
     await session.waitForText("RESUME_SHELL>", TIMEOUT);
-    await session.sendText(`${FX_BIN} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}; echo "RESUME_EXIT=$?"`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
-    await session.waitForText("RESUME_WIDTH_DONE", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("RESUME_WIDTH_DONE", TIMEOUT);
     await session.sendText("/quit");
-    await session.waitForText("RESUME_SHELL>", TIMEOUT);
+    // The prompt is on screen from the launch line, and that line shows `"RESUME_EXIT=$?"` from the start, so only the
+    // shell's line with a number shows that fx has exited.
+    const resumeExit = /RESUME_EXIT=(\d+)/;
+    expect((await session.waitForText(resumeExit, TIMEOUT)).match(resumeExit)?.[1]).toBe("0");
 
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
 
-    await session.sendText(`${FX_BIN} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
     await session.waitForText("session resumed", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
 
@@ -884,9 +1082,11 @@ test.skipIf(!tmuxAvailable())(
     const grid = await session.capturePaneGrid();
     const row = (prefix: string) =>
       grid.map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
-    expect(row("├ Observed ")).toBe(`├ Observed ${launchCommand}`);
-    expect(row("├ Ran ")).toBe(`├ Ran ${launchCommand}`);
-    expect(row("└ Stopped ")).toBe(`└ Stopped ${launchCommand}`);
+    // The run, the session's input, and its stop share one row with its
+    // latest state, so the row is the group's line.
+    expect(row("● Stopped ")).toBe("● Stopped echo, sleep · 3 calls ✓");
+    expect(row("├ Still running ")).toBeUndefined();
+    expect(row("├ Observed ")).toBeUndefined();
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
   },
   TIMEOUT * 2,
@@ -1120,7 +1320,7 @@ test.skipIf(!tmuxAvailable())(
 
     const first = await launch(fixture, gateway);
     await first.sendText("Start the managed TTY.");
-    await first.waitForText("SHELL_TTY_RESUME_STARTED", TIMEOUT);
+    await first.waitForReplyAndTurnEnd("SHELL_TTY_RESUME_STARTED", TIMEOUT);
     expect(sessionId).toMatch(/^shell-[A-Za-z0-9_-]{22}$/);
     const shellPid = await waitForRecordedPid(fixture.home, sessionId);
     expect(processAlive(shellPid)).toBe(true);
@@ -1135,7 +1335,7 @@ test.skipIf(!tmuxAvailable())(
     const resumed = await launch(
       fixture,
       gateway,
-      `${FX_BIN} --resume last`,
+      `${shellQuote(FX_BIN)} --resume last`,
     );
     await resumed.sendText("Use the earlier managed TTY.");
     await resumed.waitForText("SHELL_TTY_RESUME_OK", TIMEOUT);
@@ -1189,7 +1389,7 @@ test("fx ask exit ends its TTY terminal within one second", async () => {
     if (!processAlive(pid)) continue;
     await waitUntilGone([pid], Math.max(0, 1_000 - (Date.now() - exitedAt)));
   }
-  expect(processAlive(shellPid)).toBe(false);
+  if (shellPid !== null) expect(processAlive(shellPid)).toBe(false);
   expect(terminalRecord(fixture.home, sessionId).lifecycle).toBe("lost");
   expectNoTerminalHostDaemon(fixture);
   expect(readFileSync(fixture.tracePath, "utf8")).toContain(
@@ -1286,12 +1486,12 @@ test("TTY stop reaches a background job the terminal started", async () => {
   const gateway = startFakeGateway([
     ttyRun(
       "shell_tty_signal_run",
-      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
+      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(`${pidFile}.$$.tmp`)} && mv ${JSON.stringify(`${pidFile}.$$.tmp`)} ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
       { yield_time_ms: 0 },
     ),
     async (body) => {
       sessionId = findSessionId(JSON.parse(body)) ?? "";
-      await waitForFile(pidFile);
+      await waitForPath(pidFile, TIMEOUT);
       return fakeGatewayToolCall("shell_tty_signal_stop", "shell", {
         request: { action: "stop", session_id: sessionId, force: true },
       });
@@ -1341,10 +1541,323 @@ test("the full terminal budget starts, refuses one more, and ends together at ex
 
   const records = terminalRecords(fixture.home);
   expect(records).toHaveLength(budget);
-  const shellPids = records.map((record) => Number(record.pid));
+  // A terminal still starting when fx exits has no shell pid yet; its
+  // command is still found by name below.
+  const shellPids = records.flatMap((record) => pidOf(record) ?? []);
   await waitUntilGone(
     [...shellPids, ...processesMatching("sleep 45.75")],
     Math.max(0, 1_500 - (Date.now() - exitedAt)),
   );
   expect(records.every((record) => record.lifecycle === "lost")).toBe(true);
 }, 150_000);
+
+test("a process an ended terminal left in its session ends at exit after a full budget of later terminals", async () => {
+  const fixture = createFixture("fx-shell-tty-kept-slot-");
+  const budget = 64;
+  const pidFile = join(fixture.root, "left.pid");
+  // The command ends at once and leaves a process that ignores the hangup in
+  // the terminal's session, so the host keeps the terminal's launcher.
+  const responses: Parameters<typeof startFakeGateway>[0] = [
+    ttyRun(
+      "shell_tty_kept_slot_left",
+      `nohup sleep 47.25 >/dev/null 2>&1 & printf '%s' "$!" > ${JSON.stringify(`${pidFile}.tmp`)} && mv ${JSON.stringify(`${pidFile}.tmp`)} ${JSON.stringify(pidFile)}; disown; exit 0`,
+      { yield_time_ms: 30_000 },
+    ),
+  ];
+  // A full budget of terminals that end at once: the last one needs a slot
+  // that a gone terminal held.
+  for (let index = 0; index < budget; index += 1) {
+    responses.push(ttyRun(`shell_tty_kept_slot_${index}`, "true", { yield_time_ms: 30_000 }));
+  }
+  responses.push(fakeGatewayFinalText("KEPT_SLOT_DONE"));
+  const gateway = startFakeGateway(responses);
+  gateways.push(gateway);
+
+  const result = await runFx(["ask", "--json", "Leave a process, then run a full budget of terminals."], {
+    cwd: fixture.workspace,
+    env: { ...askEnv(fixture, gateway), FX_MAX_AGENT_STEPS: "100" },
+    timeoutMs: 120_000,
+  });
+  const exitedAt = Date.now();
+  expect(result.code).toBe(0);
+  const statuses = (JSON.parse(result.stdout) as {
+    tool_calls: Array<{ status: string }>;
+  }).tool_calls.map(({ status }) => status);
+  expect(statuses).toHaveLength(budget + 1);
+  expect(statuses.every((status) => status === "success")).toBe(true);
+
+  const leftPid = Number(readFileSync(pidFile, "utf8"));
+  expect(leftPid).toBeGreaterThan(0);
+  await waitUntilGone([leftPid], Math.max(0, 1_500 - (Date.now() - exitedAt)));
+}, 150_000);
+
+test("a tty command gets its access as FX_SOCKET and FX_TOKEN beside the older names only on dev with experimental.child_cooperation on, never an outer fx's, and with it off a person's own FX_SOCKET and FX_TOKEN, never an outer fx's", async () => {
+  // An outer fx with the experiment on gave its command the same access under
+  // both pairs, and that command started this fx.
+  const outer = { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token", FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token" };
+  // A person's own FX_SOCKET and FX_TOKEN, for another tool.
+  const own = { ...outer, FX_SOCKET: "/tmp/own-tool/s", FX_TOKEN: "own-token" };
+  const cases = [
+    { name: "on", on: true, inherited: outer },
+    { name: "off-own", on: false, inherited: own },
+    { name: "off-outer", on: false, inherited: outer },
+  ];
+  for (const { name, on, inherited } of cases) {
+    const fixture = createFixture(`fx-tty-names-${name}-`);
+    if (on) enableChildCooperation(fixture.home);
+    const gateway = startFakeGateway([
+      ttyRun("shell_tty_names", "printf 'NAMES=%s|%s|%s|%s|\\n' \"${FX_SOCKET-unset}\" \"${FX_TOKEN-unset}\" \"${FX_MCP_CALL_SOCKET-unset}\" \"${FX_MCP_CALL_TOKEN-unset}\""),
+      fakeGatewayFinalText("TTY_NAMES_DONE"),
+    ]);
+    gateways.push(gateway);
+    const result = await runFx(["ask", "--json", "Show the terminal's names."], {
+      cwd: fixture.workspace,
+      env: { ...askEnv(fixture, gateway), ...inherited },
+      timeoutMs: TIMEOUT,
+    });
+    expect({ name, code: result.code }).toEqual({ name, code: 0 });
+    const output = toolResultEnvelope(gateway.requests[1]!.body, "shell_tty_names");
+    // The output, not the command's own text, whose values are `%s`.
+    const values = output.match(/NAMES=(\/[^|]*|unset)\|([^|]*)\|([^|]*)\|([^|]*)\|/)?.slice(1);
+    expect({ name, found: values !== undefined }).toEqual({ name, found: true });
+    const [socket, token, olderSocket, olderToken] = values!;
+    if (on && buildChannel === "dev") {
+      expect(olderSocket).toStartWith("/");
+      expect(olderSocket).not.toBe("/tmp/fx-mcp-outer/s");
+      expect(olderToken).toMatch(/^[0-9a-f]{64}$/);
+      expect({ socket, token }).toEqual({ socket: olderSocket, token: olderToken });
+    } else if (inherited === own) {
+      // fx leaves a person's own new names as they are, and with no MCP tools
+      // the bridge registers no command (mcp-stdio.test.ts has the case with tools).
+      expect([socket, token, olderSocket, olderToken]).toEqual(["/tmp/own-tool/s", "own-token", "unset", "unset"]);
+    } else {
+      // New names that hold the older names' values are the outer fx's, and go with them.
+      expect([socket, token, olderSocket, olderToken]).toEqual(["unset", "unset", "unset", "unset"]);
+    }
+  }
+}, TIMEOUT * 3);
+
+test("[dev-experiment:child_cooperation] FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
+  const fixture = createFixture("fx-session-id-tty-");
+  enableChildCooperation(fixture.home);
+  const ttyGateway = startFakeGateway([
+    ttyRun("shell_tty_sid", "printf 'TTY_SID=%s TTY_PARENT=%s\\n' \"$FX_SESSION_ID\" \"${FX_PARENT_SESSION_ID-unset}\""),
+    fakeGatewayFinalText("TTY_SID_DONE"),
+  ]);
+  gateways.push(ttyGateway);
+
+  const saved = await runFx(["ask", "--json", "Check TTY session id."], {
+    cwd: fixture.workspace,
+    env: { ...askEnv(fixture, ttyGateway), FX_SESSION_ID: "outer-inherited-session" },
+    timeoutMs: TIMEOUT,
+  });
+  expect(saved.code).toBe(0);
+  const [savedSessionId] = rootSessionIds(fixture.home);
+  expect(savedSessionId).toBeDefined();
+  const ttyOutput = toolResultEnvelope(ttyGateway.requests[1]!.body, "shell_tty_sid");
+  expect(ttyOutput).toContain(`TTY_SID=${savedSessionId} TTY_PARENT=outer-inherited-session`);
+  expect(ttyOutput).not.toContain("TTY_SID=outer-inherited-session");
+
+  const unsavedGateway = startFakeGateway([
+    fakeGatewayToolCall("shell_unsaved_clean", "shell", {
+      request: {
+        action: "run",
+        command: "printf 'UNSAVED_CLEAN=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        profile: "clean",
+      },
+    }),
+    fakeGatewayToolCall("shell_unsaved_user", "shell", {
+      request: {
+        action: "run",
+        command: "printf 'UNSAVED_USER=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        profile: "user",
+      },
+    }),
+    fakeGatewayFinalText("UNSAVED_SID_DONE"),
+  ]);
+  gateways.push(unsavedGateway);
+
+  const unsaved = await runFx(["ask", "--no-save", "--json", "Check unsaved session id."], {
+    cwd: fixture.workspace,
+    env: { ...askEnv(fixture, unsavedGateway), FX_SESSION_ID: "outer-inherited-session" },
+    timeoutMs: TIMEOUT,
+  });
+  expect(unsaved.code).toBe(0);
+  expect(toolResultEnvelope(unsavedGateway.requests[1]!.body, "shell_unsaved_clean")).toContain(
+    "UNSAVED_CLEAN=unset/outer-inherited-session",
+  );
+  expect(toolResultEnvelope(unsavedGateway.requests[2]!.body, "shell_unsaved_user")).toContain(
+    "UNSAVED_USER=unset/outer-inherited-session",
+  );
+}, TIMEOUT);
+
+/// A workspace script that sends `fx session status` twice, each after the
+/// test creates a go file, then ends after the last one. The script builds
+/// the mark, so the row's own line, which shows the command the model
+/// wrote, never holds it.
+function writeStatusScript(workspace: string): void {
+  writeFileSync(
+    join(workspace, "status.sh"),
+    [
+      "mark=STATUS",
+      '"$FX_BIN" session status "$mark-MARK one" || exit 9',
+      "while [ ! -f go1 ]; do sleep 0.05; done",
+      '"$FX_BIN" session status "$mark-MARK two" || exit 9',
+      "while [ ! -f go2 ]; do sleep 0.05; done",
+      "printf 'status script done\\n'",
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "[dev-experiment:child_cooperation] a command's fx session status shows dim after its running row's own line, a newer one takes its place, and the row's end takes it away",
+  async () => {
+    const fixture = createFixture("fx-shell-status-row-");
+    enableChildCooperation(fixture.home);
+    writeStatusScript(fixture.workspace);
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("shell_status", "shell", {
+        request: { action: "run", command: "./status.sh", profile: "clean", yield_time_ms: 60_000 },
+      }),
+      fakeGatewayFinalText("STATUS_ROW_DONE"),
+    ]);
+    gateways.push(gateway);
+    const active = await launch(fixture, gateway);
+    await active.sendText("Run the status script.");
+    await active.sendKeys("Enter");
+
+    const first = await active.waitForPane((pane) => pane.includes("STATUS-MARK one"), TIMEOUT);
+    const firstRow = first.split("\n").filter((line) => line.includes("STATUS-MARK"));
+    expect(firstRow).toHaveLength(1);
+    expect(firstRow[0]!.trimEnd()).toMatch(/Running .*status\.sh \u00b7 STATUS-MARK one$/);
+    // The status is dim, as the row's verb is.
+    const escapes = await active.capturePaneEscapes();
+    const styleBefore = (marker: string) =>
+      [...escapes.slice(0, escapes.indexOf(marker)).matchAll(/\x1b\[[0-9;]*m/g)].at(-1)?.[0];
+    expect(styleBefore("Running ")).toBeDefined();
+    expect(styleBefore(" \u00b7 STATUS-MARK one")).toBe(styleBefore("Running "));
+
+    writeFileSync(join(fixture.workspace, "go1"), "");
+    const second = await active.waitForPane((pane) => pane.includes("STATUS-MARK two"), TIMEOUT);
+    expect(second).not.toContain("STATUS-MARK one");
+    expect(second.split("\n").filter((line) => line.includes("STATUS-MARK"))).toHaveLength(1);
+
+    writeFileSync(join(fixture.workspace, "go2"), "");
+    await active.waitForReplyAndTurnEnd("STATUS_ROW_DONE", TIMEOUT);
+    const scrollback = await active.captureFullScrollback();
+    expect(scrollback).not.toContain("STATUS-MARK");
+    expect(scrollback).toMatch(/Ran .*status\.sh/);
+    // The model reads the command's output, never its status.
+    expect(toolResultEnvelope(gateway.requests[1]!.body, "shell_status")).toContain("status script done");
+    for (const request of gateway.requests) expect(request.body).not.toContain("STATUS-MARK");
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "[dev-experiment:child_cooperation] fx ask in a terminal shows a command's fx session status after its running row, as the TUI does, and the row's end takes it away",
+  async () => {
+    const fixture = createFixture("fx-shell-status-ask-");
+    enableChildCooperation(fixture.home);
+    writeStatusScript(fixture.workspace);
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("ask_status", "shell", {
+        request: { action: "run", command: "./status.sh", profile: "clean", yield_time_ms: 60_000 },
+      }),
+      fakeGatewayFinalText("ASK_STATUS_DONE"),
+    ]);
+    gateways.push(gateway);
+    const ask = [FX_BIN, "ask", "Run the status script."].map(shellQuote).join(" ");
+    const session = await TmuxSession.create({
+      isolated: true,
+      cmd: `/bin/sh -c ${shellQuote(`${ask}; printf '\\n__FX_EXIT_%s__\\n' "$?"`)}`,
+      cwd: fixture.workspace,
+      env: askEnv(fixture, gateway),
+      width: 120,
+      height: 32,
+      remainOnExit: true,
+    });
+    sessions.push(session);
+
+    const first = await session.waitForPane((pane) => pane.includes("STATUS-MARK one"), TIMEOUT);
+    const firstRow = first.split("\n").filter((line) => line.includes("STATUS-MARK"));
+    expect(firstRow).toHaveLength(1);
+    expect(firstRow[0]!.trimEnd()).toMatch(/Running .*status\.sh \u00b7 STATUS-MARK one$/);
+
+    writeFileSync(join(fixture.workspace, "go1"), "");
+    const second = await session.waitForPane((pane) => pane.includes("STATUS-MARK two"), TIMEOUT);
+    expect(second).not.toContain("STATUS-MARK one");
+
+    writeFileSync(join(fixture.workspace, "go2"), "");
+    await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("STATUS-MARK");
+    // fx ask's row keeps its verb when its call ends, with no status after it.
+    const rows = scrollback.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
+    expect(rows).toEqual(["● Running ./status.sh"]);
+    expect(scrollback).toContain("ASK_STATUS_DONE");
+    for (const request of gateway.requests) expect(request.body).not.toContain("STATUS-MARK");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "[dev-experiment:child_cooperation] a subagent's command's fx session status shows on that command's own row on the subagent's screen, and goes when the command ends",
+  async () => {
+    const fixture = createFixture("fx-shell-status-child-");
+    enableChildCooperation(fixture.home);
+    writeStatusScript(fixture.workspace);
+    const childBodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!body.includes("MAIN_STATUS_PROMPT")) {
+        childBodies.push(body);
+        if (body.includes('"child_status"')) return fakeGatewayFinalText("CHILD_STATUS_DONE");
+        return fakeGatewayToolCall("child_status", "shell", {
+          request: { action: "run", command: "./status.sh", profile: "clean", yield_time_ms: 60_000 },
+        });
+      }
+      if (body.includes("Subagent report")) return fakeGatewayFinalText("REPORT_NOTED");
+      if (body.includes('"main_child"')) return fakeGatewayFinalText("DISPATCHED");
+      return fakeGatewayToolCall("main_child", "subagent", {
+        request: { action: "message", agent: "builder", message: "CHILD_STATUS_TASK run the script" },
+      });
+    });
+    gateways.push(gateway);
+    const active = await launch(fixture, gateway);
+    await active.sendText("MAIN_STATUS_PROMPT");
+    await active.sendKeys("Enter");
+    await active.waitForReplyAndTurnEnd("DISPATCHED", TIMEOUT);
+    await waitForCondition(() => childBodies.length > 0, TIMEOUT);
+
+    // The subagent's screen, opened from the agent list: Down opens it on
+    // main's row, the next Down selects the subagent, and Enter switches.
+    await active.sendKeys("Down");
+    await active.waitForPane((pane) => pane.includes("esc back") && /[├└] builder /.test(pane), TIMEOUT);
+    await active.sendKeys("Down");
+    await active.waitForText("enter switch", TIMEOUT);
+    await active.sendKeys("Enter");
+    const first = await active.waitForPane(
+      (pane) => pane.includes("STATUS-MARK one") && !pane.includes("esc back"),
+      TIMEOUT,
+    );
+    const firstRow = first.split("\n").filter((line) => line.includes("STATUS-MARK"));
+    expect(firstRow).toHaveLength(1);
+    expect(firstRow[0]!.trimEnd()).toMatch(/Running .*status\.sh \u00b7 STATUS-MARK one$/);
+
+    writeFileSync(join(fixture.workspace, "go1"), "");
+    const second = await active.waitForPane((pane) => pane.includes("STATUS-MARK two"), TIMEOUT);
+    expect(second).not.toContain("STATUS-MARK one");
+
+    writeFileSync(join(fixture.workspace, "go2"), "");
+    const ended = await active.waitForPane((pane) => pane.includes("CHILD_STATUS_DONE"), TIMEOUT);
+    expect(ended).not.toContain("STATUS-MARK");
+    expect(ended).toMatch(/Ran .*status\.sh/);
+    // The child's model reads the command's output, never its status.
+    for (const body of childBodies) expect(body).not.toContain("STATUS-MARK");
+    expect(childBodies.some((body) => body.includes("status script done"))).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+  },
+  TIMEOUT * 2,
+);

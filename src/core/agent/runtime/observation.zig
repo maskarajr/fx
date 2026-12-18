@@ -9,6 +9,7 @@ pub const ModelPurpose = enum { agent, compaction, vision, title, permission_rev
 pub const TurnOutcome = enum { completed, interrupted, failed, paused, yielded, cancelled, fenced };
 pub const WaitKind = enum { approval, question, mcp_form, mcp_url };
 pub const WaitOutcome = enum { accepted, denied, cancelled, failed, timed_out };
+// The published SDK type still lists `input_required`; fx no longer sends it.
 pub const McpStatus = enum { success, failure, cancelled, input_required, unavailable, unknown };
 pub const WaitRequest = struct {
     kind: WaitKind,
@@ -19,7 +20,7 @@ pub const WaitRequest = struct {
     questions: []const types.QuestionBatchEntry = &.{},
     server_name: ?[]const u8 = null,
 };
-pub const McpIdentity = struct { call_id: ?[]const u8, server: []const u8, tool: []const u8, transport: ?[]const u8 };
+const McpIdentity = struct { call_id: ?[]const u8, server: []const u8, tool: []const u8, transport: ?[]const u8 };
 
 pub const Event = union(enum) {
     turn_start: struct { input: []const u8, resumed: bool },
@@ -44,7 +45,9 @@ pub const Event = union(enum) {
         usage: ?types.ToolUsage = null,
     },
     /// Accepted into the engine's conversation, not a durable-write receipt.
-    tool_result: struct { call: types.ToolCall, output: []const u8, status: types.PersistedToolStatus },
+    /// `output` is what the model reads; `hook_replaced` says a PostToolUse
+    /// hook replaced the tool's own output with it.
+    tool_result: struct { call: types.ToolCall, output: []const u8, status: types.PersistedToolStatus, hook_replaced: bool },
     /// The whole permission evaluation, not necessarily a human wait.
     permission_start: types.ToolCall,
     permission_end: struct { call: types.ToolCall, decision: ?types.ToolPermissionDecision = null, error_name: ?[]const u8 = null },
@@ -58,7 +61,7 @@ pub const Event = union(enum) {
         child_id: []const u8,
         work_id: []const u8,
         operation_id: ?[]const u8 = null,
-        phase: enum { dispatched, completed, yielded, replayed, failed, cancelled, feedback_queued, feedback_applied, feedback_not_applied },
+        phase: enum { dispatched, completed, replayed, failed, cancelled, feedback_queued, feedback_applied, feedback_not_applied },
     },
 };
 

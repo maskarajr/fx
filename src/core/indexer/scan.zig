@@ -12,6 +12,7 @@
 //! folders it holds can vary between runs.
 
 const std = @import("std");
+
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const git_config = @import("git_config.zig");
@@ -37,6 +38,10 @@ pub const Options = struct {
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = &default_skipped_names,
     max_workers: usize = 8,
+    /// When `tree_mod.nowNs()` reaches this, the scan stops with
+    /// `error.Canceled`, as when its stop flag is raised. The workers check
+    /// it themselves, so it holds however busy the caller's threads are.
+    stop_at_ns: ?i64 = null,
 };
 
 pub const Result = struct {
@@ -50,6 +55,35 @@ pub const Result = struct {
 };
 
 pub const Error = error{ OutOfMemory, Canceled, RootUnavailable };
+
+pub const ImmediateOptions = struct {
+    /// Stop reading entries past this count and report `incomplete`, keeping
+    /// immediate-directory work bounded and deterministic.
+    max_entries: usize = 2048,
+    max_path_bytes: usize = 2048,
+    /// Cap `.git/index` size read on a miss; larger indexes report `incomplete`
+    /// so a single miss never loads a huge repository index.
+    max_index_bytes: usize = 2 * 1024 * 1024,
+    /// Cap total temporary scratch memory per miss; exceeding it reports
+    /// `incomplete` rather than growing unboundedly.
+    max_scratch_bytes: usize = 4 * 1024 * 1024,
+    /// Folder and file names skipped outside repositories and below an
+    /// ignored root. Never applied inside a repository.
+    skipped_names: []const []const u8 = &default_skipped_names,
+    include_hidden: bool = false,
+};
+
+pub const ImmediateFiles = struct {
+    /// Immediate regular file basenames in the target directory that pass
+    /// ignore, skip, and hidden rules, sorted bytewise. Owned by `arena`.
+    names: []const []const u8 = &.{},
+    /// True when the directory, ignore rules, git config, or git index could
+    /// not be read completely, or `max_entries` was exceeded.
+    incomplete: bool = false,
+    /// True when the directory itself is hidden, skipped, ignored, or a nested
+    /// repository boundary.
+    directory_excluded: bool = false,
+};
 
 /// Workers stop reading folders past this many collected entries, so a huge
 /// tree cannot exhaust memory. Below it, the cap keeps a sorted prefix. Past
@@ -122,6 +156,8 @@ const Listing = struct {
     ignore_file: ?[]const u8 = null,
     files: []const []const u8 = &.{},
     children: []const Child = &.{},
+    /// Entries left out by name, as root-relative paths.
+    skipped: []const []const u8 = &.{},
 };
 
 const Worker = struct {
@@ -135,7 +171,8 @@ const Shared = struct {
     root_dir: std.Io.Dir,
     root_abs: []const u8,
     rules: *const Rules,
-    stop: ?*std.atomic.Value(bool),
+    stop: ?*const std.atomic.Value(bool),
+    stop_at_ns: ?i64 = null,
     collect_limit: usize,
     scan_started_ns: i64,
 
@@ -150,9 +187,30 @@ const Shared = struct {
     incomplete: std.atomic.Value(bool) = .init(false),
     limit_reached: std.atomic.Value(bool) = .init(false),
     overlong: std.atomic.Value(usize) = .init(0),
+    /// `stop_at_ns` passed; sticky, so every later check agrees.
+    expired: std.atomic.Value(bool) = .init(false),
+    checks: std.atomic.Value(u32) = .init(0),
 
     fn canceled(self: *Shared) bool {
-        return if (self.stop) |flag| flag.load(.acquire) else false;
+        if (self.stop) |flag| if (flag.load(.acquire)) return true;
+        const at = self.stop_at_ns orelse return false;
+        if (self.expired.load(.acquire)) return true;
+        // A clock read on every entry would cost more than the entry.
+        if (self.checks.fetchAdd(1, .monotonic) % 64 != 0) return false;
+        if (tree_mod.nowNs() < at) return false;
+        self.expired.store(true, .release);
+        return true;
+    }
+
+    /// `canceled`, reading the clock every time: for checks made once per
+    /// phase or per folder rather than per entry.
+    fn canceledNow(self: *Shared) bool {
+        if (self.stop) |flag| if (flag.load(.acquire)) return true;
+        const at = self.stop_at_ns orelse return false;
+        if (self.expired.load(.acquire)) return true;
+        if (tree_mod.nowNs() < at) return false;
+        self.expired.store(true, .release);
+        return true;
     }
 
     fn fail(self: *Shared, err: Error) void {
@@ -195,7 +253,7 @@ const Shared = struct {
 
 /// Lists `root` (absolute). `alloc` must be safe to use from several threads;
 /// the result owns its memory.
-pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.atomic.Value(bool)) Error!Result {
+pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const std.atomic.Value(bool)) Error!Result {
     // Taken before anything is read: a stamp is reusable only if its times
     // are older than this by the granularity margin.
     const scan_started_ns = tree_mod.nowNs();
@@ -231,6 +289,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
         .root_abs = root,
         .rules = &rules,
         .stop = stop,
+        .stop_at_ns = options.stop_at_ns,
         .collect_limit = std.math.mul(usize, options.candidate_cap, collect_factor) catch std.math.maxInt(usize),
         .scan_started_ns = scan_started_ns,
     };
@@ -255,7 +314,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
 
     runMain(&shared, workers);
     if (shared.failure) |err| return err;
-    if (shared.canceled()) return error.Canceled;
+    if (shared.canceledNow()) return error.Canceled;
 
     var listing_count: usize = 0;
     for (workers) |*worker| listing_count += worker.listings.items.len;
@@ -269,8 +328,12 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
     }
 
     var entries: std.ArrayList(Entry) = .empty;
-    try assemble(arena, scratch, listings, rules.repository, &entries);
+    try assemble(arena, scratch, &shared, listings, rules.repository, &entries);
+    // Assembling and sorting a large tree can take longer than the walk, so
+    // a stop that comes due meanwhile still ends the scan.
+    if (shared.canceledNow()) return error.Canceled;
     std.mem.sortUnstable(Entry, entries.items, {}, entryLessThan);
+    if (shared.canceledNow()) return error.Canceled;
     var cap_reached = false;
     if (capCut(entries.items, options.candidate_cap)) |len| {
         entries.shrinkRetainingCapacity(len);
@@ -290,6 +353,19 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
     for (rules.sources.items, stamps) |request, *stamp| stamp.* = tree_mod.sourceStamp(try arena.dupe(u8, request.path), request.identity_only, request.follow_symlinks, scan_started_ns);
     const skipped_names = try arena.alloc([]const u8, options.skipped_names.len);
     for (options.skipped_names, skipped_names) |name, *copy| copy.* = try arena.dupe(u8, name);
+    // Each worker kept the skips of the folders it read; sorting makes the
+    // list independent of which worker read which folder.
+    var skipped_count: usize = 0;
+    for (listings) |listing| skipped_count += listing.skipped.len;
+    const skipped = try arena.alloc([]const u8, skipped_count);
+    var skipped_at: usize = 0;
+    for (listings) |listing| {
+        for (listing.skipped) |path| {
+            skipped[skipped_at] = try arena.dupe(u8, path);
+            skipped_at += 1;
+        }
+    }
+    std.mem.sortUnstable([]const u8, skipped, {}, pathLessThan);
 
     // Every allocation comes before `result_arena` is copied into the result:
     // a block the arena adds after the copy would be missing from it and leak.
@@ -305,6 +381,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
             .cap_reached = cap_reached,
             .skipped_overlong = shared.overlong.load(.acquire),
             .skipped_names = skipped_names,
+            .skipped = skipped,
             .entries = entries.items,
             .folders = folders.items,
             .sources = stamps,
@@ -316,10 +393,23 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*std.at
 /// itself ignored, and returns the ignore lists that apply above the root.
 /// The index's bytes come from `index_alloc` and are left in `rules`.
 fn repositoryRules(arena: Allocator, index_alloc: Allocator, root: []const u8, rules: *Rules, incomplete: *bool) Allocator.Error!?[]const *const ignore.PatternList {
+    return repositoryRulesWithLimit(arena, index_alloc, root, rules, incomplete, git_index.max_index_bytes, false);
+}
+
+fn repositoryRulesWithLimit(
+    arena: Allocator,
+    index_alloc: Allocator,
+    root: []const u8,
+    rules: *Rules,
+    incomplete: *bool,
+    max_index_bytes: usize,
+    fail_closed_invalid_git: bool,
+) Allocator.Error!?[]const *const ignore.PatternList {
     const maybe_found = layout_mod.discover(arena, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidGitFile => blk: {
             debug_trace.logf("indexer", "scan uses plain rules reason=invalid_git_file root={s}", .{root});
+            if (fail_closed_invalid_git) incomplete.* = true;
             break :blk null;
         },
     };
@@ -341,7 +431,7 @@ fn repositoryRules(arena: Allocator, index_alloc: Allocator, root: []const u8, r
     if (wide.unavailable.len > 0) incomplete.* = true;
     for (loaded.paths) |read| try rules.sources.append(arena, .{ .path = read.path, .identity_only = false, .follow_symlinks = read.follow_symlinks });
     if (settings.excludes_file) |path| try rules.sources.append(arena, .{ .path = path, .identity_only = false, .follow_symlinks = settings.excludes_file_follows_symlinks });
-    for ([_][]const u8{"info/exclude"}) |name| try rules.sources.append(arena, .{ .path = try std.Io.Dir.path.join(arena, &.{ found.common_dir, name }), .identity_only = false });
+    try rules.sources.append(arena, .{ .path = try sources.infoExcludePath(arena, found.common_dir), .identity_only = false });
     for ([_][]const u8{ "index", "HEAD", "commondir" }) |name| try rules.sources.append(arena, .{ .path = try std.Io.Dir.path.join(arena, &.{ found.git_dir, name }), .identity_only = false });
 
     var lists: std.ArrayList(*const ignore.PatternList) = .empty;
@@ -381,7 +471,7 @@ fn repositoryRules(arena: Allocator, index_alloc: Allocator, root: []const u8, r
     rules.prefix = found.prefix;
     const index_path = try std.Io.Dir.path.join(arena, &.{ found.git_dir, "index" });
     const hash: git_index.HashFormat = if (settings.object_format == .sha256) .sha256 else .sha1;
-    switch (try git_index.read(arena, index_alloc, index_path, hash)) {
+    switch (try git_index.readBounded(arena, index_alloc, index_path, hash, max_index_bytes)) {
         .missing => {},
         .unavailable => |reason| {
             debug_trace.logf("indexer", "scan index unavailable reason={s} root={s}", .{ reason, root });
@@ -482,6 +572,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     const shares_rule_path = !rules.repository or std.mem.eql(u8, job.rule_path, job.rel);
     var files: std.ArrayList([]const u8) = .empty;
     var child_entries: std.ArrayList(Child) = .empty;
+    var skipped: std.ArrayList([]const u8) = .empty;
     var saw_dot_git = false;
     var iterator = dir.iterate();
     while (true) {
@@ -496,7 +587,18 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
             continue;
         }
         listing.has_entries = true;
-        if (!rules.repository and rules.skipped(entry.name)) continue;
+        if (!rules.repository and rules.skipped(entry.name)) {
+            // Kept so a listing can name what it left out
+            // (`tests/tla/indexer/SkipNote.tla` NoteHonest). A path over the
+            // limit can't be named, so it counts as overlong instead.
+            const skipped_rel = try joinPath(arena, job.rel, entry.name);
+            if (skipped_rel.len > rules.max_path_bytes) {
+                _ = shared.overlong.fetchAdd(1, .acq_rel);
+            } else {
+                try skipped.append(arena, skipped_rel);
+            }
+            continue;
+        }
 
         const rel = try joinPath(arena, job.rel, entry.name);
         const rule_path = if (shares_rule_path) rel else try joinPath(arena, job.rule_path, entry.name);
@@ -551,6 +653,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     }
     listing.files = files.items;
     listing.children = child_entries.items;
+    listing.skipped = skipped.items;
     const total = shared.collected.fetchAdd(files.items.len + child_entries.items.len, .acq_rel) + files.items.len + child_entries.items.len;
     if (total > shared.collect_limit) {
         if (!shared.limit_reached.swap(true, .acq_rel)) {
@@ -569,9 +672,267 @@ fn joinPath(arena: Allocator, parent: []const u8, name: []const u8) Allocator.Er
     return std.mem.concat(arena, u8, &.{ parent, "/", name });
 }
 
+fn validRelativeDirectory(parent_rel: []const u8) bool {
+    if (parent_rel.len == 0) return true;
+    if (parent_rel[0] == '/' or parent_rel[parent_rel.len - 1] == '/') return false;
+    if (std.mem.findScalar(u8, parent_rel, 0) != null) return false;
+    var parts = std.mem.splitScalar(u8, parent_rel, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+fn hasHiddenDirectoryPart(parent_rel: []const u8) bool {
+    if (parent_rel.len == 0) return false;
+    var parts = std.mem.splitScalar(u8, parent_rel, '/');
+    while (parts.next()) |part| {
+        if (part.len > 0 and part[0] == '.') return true;
+    }
+    return false;
+}
+
+/// Bounds temporary scratch allocations for one immediate-directory lookup so
+/// oversized repository metadata falls back safely instead of exhausting memory.
+const ScratchBudget = struct {
+    child: Allocator,
+    limit_bytes: usize,
+    used_bytes: usize = 0,
+    exceeded: bool = false,
+
+    fn allocator(self: *ScratchBudget) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ScratchBudget = @ptrCast(@alignCast(ctx));
+        if (len > self.limit_bytes - self.used_bytes) {
+            self.exceeded = true;
+            return null;
+        }
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.used_bytes += len;
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ScratchBudget = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and new_len - memory.len > self.limit_bytes - self.used_bytes) {
+            self.exceeded = true;
+            return false;
+        }
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if (new_len >= memory.len) {
+            self.used_bytes += new_len - memory.len;
+        } else {
+            self.used_bytes -|= memory.len - new_len;
+        }
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ScratchBudget = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and new_len - memory.len > self.limit_bytes - self.used_bytes) {
+            self.exceeded = true;
+            return null;
+        }
+        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        if (new_len >= memory.len) {
+            self.used_bytes += new_len - memory.len;
+        } else {
+            self.used_bytes -|= memory.len - new_len;
+        }
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ScratchBudget = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.used_bytes -|= memory.len;
+    }
+};
+
+const NestedGitCheck = enum { absent, boundary, unavailable };
+
+/// Checks whether `dir` (at absolute path `absolute`) contains a nested `.git`
+/// repository boundary, failing closed on unexpected stat errors, symlinks, or
+/// malformed `.git` files.
+fn checkNestedGitBoundary(scratch: Allocator, dir: std.Io.Dir, absolute: []const u8) Allocator.Error!NestedGitCheck {
+    const io = io_mod.getIo();
+    const stat = dir.statFile(io, ".git", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .absent,
+        else => return .unavailable,
+    };
+    if (stat.kind == .sym_link) return .unavailable;
+    return switch (try layout_mod.nestedRepository(scratch, absolute)) {
+        .repository => .boundary,
+        .invalid => .unavailable,
+        .none => .absent,
+    };
+}
+
+/// Lists immediate regular files in `parent_rel` under `workspace_root` using
+/// the indexer's ignore and skip rules without recursing or following symlinks.
+/// Scratch memory comes from `scratch_alloc` under `options.max_scratch_bytes`
+/// and is freed before return; only returned names belong to `arena`. Fails
+/// closed with `incomplete = true` on unreadable or oversized metadata,
+/// unknown `.git` stat failures, or when `options.max_entries` is exceeded.
+pub fn listImmediateFiles(
+    arena: Allocator,
+    scratch_alloc: Allocator,
+    workspace_root: []const u8,
+    parent_rel: []const u8,
+    options: ImmediateOptions,
+) Allocator.Error!ImmediateFiles {
+    if (!std.Io.Dir.path.isAbsolute(workspace_root) or !validRelativeDirectory(parent_rel)) {
+        return .{ .incomplete = true };
+    }
+    if (!options.include_hidden and hasHiddenDirectoryPart(parent_rel)) {
+        return .{ .directory_excluded = true };
+    }
+
+    var budget: ScratchBudget = .{ .child = scratch_alloc, .limit_bytes = options.max_scratch_bytes };
+    return listImmediateFilesBudgeted(arena, budget.allocator(), workspace_root, parent_rel, options) catch |err| switch (err) {
+        error.OutOfMemory => if (budget.exceeded) .{ .incomplete = true } else return error.OutOfMemory,
+    };
+}
+
+fn listImmediateFilesBudgeted(
+    arena: Allocator,
+    scratch_alloc: Allocator,
+    workspace_root: []const u8,
+    parent_rel: []const u8,
+    options: ImmediateOptions,
+) Allocator.Error!ImmediateFiles {
+    var scratch_arena = std.heap.ArenaAllocator.init(scratch_alloc);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    var rules: Rules = .{
+        .repository = false,
+        .fold_case = false,
+        .prefix = "",
+        .skipped_names = options.skipped_names,
+        .max_path_bytes = options.max_path_bytes,
+    };
+    defer scratch_alloc.free(rules.index_bytes);
+
+    var incomplete = false;
+    var lists: std.ArrayList(*const ignore.PatternList) = .empty;
+    if (try repositoryRulesWithLimit(scratch, scratch_alloc, workspace_root, &rules, &incomplete, options.max_index_bytes, true)) |root_lists| {
+        try lists.appendSlice(scratch, root_lists);
+    }
+    if (incomplete) return .{ .incomplete = true };
+
+    const io = io_mod.getIo();
+    var current_dir = std.Io.Dir.openDirAbsolute(io, workspace_root, .{ .iterate = parent_rel.len == 0 }) catch {
+        return .{ .incomplete = true };
+    };
+    defer current_dir.close(io);
+
+    switch (try sources.loadDirectory(scratch, current_dir, rules.prefix)) {
+        .list => |list| try lists.append(scratch, list),
+        .absent => {},
+        .unavailable => return .{ .incomplete = true },
+    }
+
+    var cur_rel: []const u8 = "";
+    var cur_rule_path: []const u8 = rules.prefix;
+    var parent_excluded = false;
+
+    if (parent_rel.len > 0) {
+        var parts = std.mem.splitScalar(u8, parent_rel, '/');
+        while (parts.next()) |component| {
+            const is_last = parts.rest().len == 0;
+            if (!rules.repository and rules.skipped(component)) {
+                return .{ .directory_excluded = true };
+            }
+            cur_rel = try joinPath(scratch, cur_rel, component);
+            cur_rule_path = try joinPath(scratch, cur_rule_path, component);
+
+            const dir_tracked = rules.repository and rules.tracked_dirs.contains(cur_rule_path);
+            if (rules.repository) {
+                if (rules.gitlinks.contains(cur_rule_path)) return .{ .directory_excluded = true };
+                const dir_excluded = parent_excluded or excludedPath(lists.items, cur_rule_path, true, rules.fold_case);
+                if (dir_excluded and !dir_tracked) return .{ .directory_excluded = true };
+                parent_excluded = dir_excluded;
+            } else if (excludedPath(lists.items, cur_rule_path, true, false)) {
+                return .{ .directory_excluded = true };
+            }
+
+            const next_dir = current_dir.openDir(io, component, .{ .iterate = is_last, .follow_symlinks = false }) catch {
+                return .{ .incomplete = true };
+            };
+            current_dir.close(io);
+            current_dir = next_dir;
+
+            if (!dir_tracked) {
+                const absolute = try std.Io.Dir.path.join(scratch, &.{ workspace_root, cur_rel });
+                switch (try checkNestedGitBoundary(scratch, current_dir, absolute)) {
+                    .absent => {},
+                    .boundary => return .{ .directory_excluded = true },
+                    .unavailable => return .{ .incomplete = true },
+                }
+            }
+
+            if (!parent_excluded) {
+                switch (try sources.loadDirectory(scratch, current_dir, cur_rule_path)) {
+                    .list => |list| try lists.append(scratch, list),
+                    .absent => {},
+                    .unavailable => return .{ .incomplete = true },
+                }
+            }
+        }
+    }
+
+    var entries_seen: usize = 0;
+    var names: std.ArrayList([]const u8) = .empty;
+    var iterator = current_dir.iterate();
+    while (true) {
+        const entry = (iterator.next(io) catch return .{ .incomplete = true }) orelse break;
+        entries_seen += 1;
+        if (entries_seen > options.max_entries) return .{ .incomplete = true };
+        if (std.mem.eql(u8, entry.name, ".git")) continue;
+        if (!options.include_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
+        if (!rules.repository and rules.skipped(entry.name)) continue;
+
+        var kind = entry.kind;
+        if (kind == .unknown) {
+            kind = (current_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind;
+        }
+        if (kind != .file) continue;
+
+        const rel_len = if (parent_rel.len == 0) entry.name.len else parent_rel.len + 1 + entry.name.len;
+        if (rel_len > options.max_path_bytes) continue;
+
+        const file_rule_path = try joinPath(scratch, cur_rule_path, entry.name);
+        const tracked = rules.repository and rules.tracked_files.contains(file_rule_path);
+        if (!tracked) {
+            if (parent_excluded) continue;
+            if (excludedPath(lists.items, file_rule_path, false, rules.fold_case)) continue;
+        }
+        try names.append(scratch, try scratch.dupe(u8, entry.name));
+    }
+
+    std.mem.sortUnstable([]const u8, names.items, {}, pathLessThan);
+    const owned = try arena.alloc([]const u8, names.items.len);
+    for (names.items, owned) |name, *slot| {
+        slot.* = try arena.dupe(u8, name);
+    }
+    return .{ .names = owned };
+}
+
 /// Applies git's folder rules bottom-up and gathers the visible entries.
 /// `out` and its paths use `arena`; the bookkeeping uses `scratch`.
-fn assemble(arena: Allocator, scratch: Allocator, listings: []const *const Listing, repository: bool, out: *std.ArrayList(Entry)) Allocator.Error!void {
+fn assemble(arena: Allocator, scratch: Allocator, shared: *Shared, listings: []const *const Listing, repository: bool, out: *std.ArrayList(Entry)) (Allocator.Error || error{Canceled})!void {
     var by_path: std.StringHashMapUnmanaged(usize) = .empty;
     try by_path.ensureTotalCapacity(scratch, @intCast(listings.len));
     for (listings, 0..) |listing, index| by_path.putAssumeCapacity(listing.rel, index);
@@ -610,6 +971,7 @@ fn assemble(arena: Allocator, scratch: Allocator, listings: []const *const Listi
     }
     try out.ensureTotalCapacityPrecise(arena, out.items.len + count);
     for (listings, 0..) |listing, index| {
+        if (shared.canceledNow()) return error.Canceled;
         if (!visible[index]) continue;
         for (listing.files) |path| out.appendAssumeCapacity(.{ .path = try arena.dupe(u8, path), .kind = .file });
         for (listing.children) |child| {
@@ -623,6 +985,10 @@ fn childShown(child: Child, by_path: *const std.StringHashMapUnmanaged(usize), v
         .boundary => true,
         .entered => if (by_path.get(child.rel)) |child_index| visible[child_index] else true,
     };
+}
+
+fn pathLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
 }
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
@@ -664,6 +1030,29 @@ test "the cap counts files and keeps the folder rows before the next file" {
     try std.testing.expectEqual(@as(?usize, null), capCut(&entries, 2));
     try std.testing.expectEqual(@as(?usize, null), capCut(&entries, 3));
     try std.testing.expectEqual(@as(?usize, null), capCut(entries[4..], 0));
+}
+
+test "folder rows the cap does not count stay within the collection limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    const folders_per_listing = 20;
+    for (0..folders_per_listing) |i| {
+        for (0..folders_per_listing) |j| try tree.dir(try arena.print("plain/d{d:0>2}/s{d:0>2}", .{ i, j }));
+    }
+    const root = try std.Io.Dir.path.join(arena, &.{ tree.root, "plain" });
+    const cap = 10;
+    // The walk stops after the listing that crosses the limit; each worker
+    // may finish one listing it already started.
+    for ([_]usize{ 1, 8 }) |workers| {
+        var result = try scan(std.testing.allocator, root, .{ .candidate_cap = cap, .max_workers = workers }, null);
+        defer result.deinit();
+        try std.testing.expect(result.tree.incomplete and result.tree.cap_reached);
+        try std.testing.expectEqual(@as(usize, 0), testFileCount(result.tree.entries));
+        try std.testing.expect(result.tree.entries.len <= collect_factor * cap + workers * folders_per_listing);
+    }
 }
 
 const TestTree = struct {
@@ -800,9 +1189,13 @@ test "plain scan applies .gitignore files and the skipped names, also below an i
         .{ .path = "sub", .kind = .directory },
         .{ .path = "tracked.txt", .kind = .file },
     });
+    // What the names left out, a file named like a skipped folder included,
+    // so a listing can say so.
+    try expectSkipped(result, &.{ "build", "node_modules", "sub/dist" });
 
     var custom = try scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ tree.root, "repo/plain" }), .{ .skipped_names = &.{"src"} }, null);
     defer custom.deinit();
+    try expectSkipped(custom, &.{"src"});
     try expectEntries(custom, &.{
         .{ .path = ".gitignore", .kind = .file },
         .{ .path = "build", .kind = .directory },
@@ -814,6 +1207,58 @@ test "plain scan applies .gitignore files and the skipped names, also below an i
         .{ .path = "sub/dist", .kind = .file },
         .{ .path = "tracked.txt", .kind = .file },
     });
+}
+
+fn expectSkipped(result: Result, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, result.tree.skipped.len);
+    for (expected, result.tree.skipped) |want, have| try std.testing.expectEqualStrings(want, have);
+}
+
+test "a plain scan records each entry it skipped by name, the same with one worker or many" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The temporary folder sits below an ignored path, so plain rules apply.
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    for (0..200) |i| {
+        try tree.file(try arena.print("w/p{d:0>3}/src/a.js", .{i}), "x");
+        try tree.file(try arena.print("w/p{d:0>3}/dist/b.js", .{i}), "x");
+        // Inside a skipped folder, so never read.
+        try tree.file(try arena.print("w/p{d:0>3}/dist/build/c.js", .{i}), "x");
+        try tree.file(try arena.print("w/p{d:0>3}/node_modules/m/d.js", .{i}), "x");
+    }
+    const root = try std.Io.Dir.path.join(arena, &.{ tree.root, "w" });
+
+    var serial = try scan(std.testing.allocator, root, .{ .max_workers = 1 }, null);
+    defer serial.deinit();
+    try std.testing.expect(!serial.tree.repository);
+    try std.testing.expectEqual(@as(usize, 400), serial.tree.skipped.len);
+    try std.testing.expectEqualStrings("p000/dist", serial.tree.skipped[0]);
+    try std.testing.expectEqualStrings("p000/node_modules", serial.tree.skipped[1]);
+    try std.testing.expectEqualStrings("p199/node_modules", serial.tree.skipped[399]);
+    // Workers take the folders in any order; the list never changes.
+    for (0..20) |_| {
+        var parallel = try scan(std.testing.allocator, root, .{ .max_workers = 8 }, null);
+        defer parallel.deinit();
+        try std.testing.expectEqual(serial.tree.skipped.len, parallel.tree.skipped.len);
+        for (serial.tree.skipped, parallel.tree.skipped) |a, b| try std.testing.expectEqualStrings(a, b);
+    }
+
+    // A skipped entry whose path is over the limit can't be named, so it
+    // counts as overlong: `p000/node_modules` here, and each `src/a.js`.
+    var short = try scan(std.testing.allocator, root, .{ .max_path_bytes = 10 }, null);
+    defer short.deinit();
+    try std.testing.expectEqual(@as(usize, 200), short.tree.skipped.len);
+    for (short.tree.skipped) |path| try std.testing.expect(std.mem.endsWith(u8, path, "/dist"));
+    try std.testing.expectEqual(@as(usize, 400), short.tree.skipped_overlong);
+
+    // Inside a repository git's rules decide and nothing is skipped by name.
+    try tree.repo(arena, "w", &.{});
+    var repository = try scan(std.testing.allocator, root, .{}, null);
+    defer repository.deinit();
+    try std.testing.expect(repository.tree.repository);
+    try std.testing.expectEqual(@as(usize, 0), repository.tree.skipped.len);
 }
 
 test "scan caps, skips overlong paths, cancels and is the same with one worker or many" {
@@ -874,6 +1319,8 @@ test "scan caps, skips overlong paths, cancels and is the same with one worker o
 
     var stop: std.atomic.Value(bool) = .init(true);
     try std.testing.expectError(error.Canceled, scan(std.testing.allocator, root, .{}, &stop));
+    // A stop time already past cancels the same way, with no flag.
+    try std.testing.expectError(error.Canceled, scan(std.testing.allocator, root, .{ .stop_at_ns = tree_mod.nowNs() - 1 }, null));
     try std.testing.expectError(error.RootUnavailable, scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ root, "missing" }), .{}, null));
 }
 
@@ -972,4 +1419,85 @@ test "refresh trusts an old unchanged tree and rejects every kind of change" {
             return error.TestExpectedStale;
         }
     }
+}
+
+test "listImmediateFiles bounds work, skips symlinks and hidden or ignored files, and never recurses" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    // Non-repo workspace with .gitignore, hidden file, symlink, subdir, ignored dir, and skipped dir.
+    try tree.file("plain/.gitignore", "ignored.rs\nignored_dir/\n");
+    try tree.file("plain/src/branch_store.rs", "ok");
+    try tree.file("plain/src/memory_store.rs", "ok");
+    try tree.file("plain/src/ignored.rs", "no");
+    try tree.file("plain/src/.hidden_store.rs", "no");
+    try tree.file("plain/src/sub/deep_store.rs", "no");
+    try tree.file("plain/ignored_dir/secret.rs", "no");
+    try tree.file("plain/node_modules/pkg.rs", "no");
+    try tree.tmp.dir.symLink(std.testing.io, "branch_store.rs", "plain/src/link_store.rs", .{});
+    try tree.tmp.dir.symLink(std.testing.io, "src", "plain/link_src", .{ .is_directory = true });
+
+    const plain_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "plain" });
+    const src_files = try listImmediateFiles(arena, std.testing.allocator, plain_root, "src", .{});
+    try std.testing.expect(!src_files.incomplete);
+    try std.testing.expect(!src_files.directory_excluded);
+    try std.testing.expectEqual(@as(usize, 2), src_files.names.len);
+    try std.testing.expectEqualStrings("branch_store.rs", src_files.names[0]);
+    try std.testing.expectEqualStrings("memory_store.rs", src_files.names[1]);
+
+    // Ignored directory, skipped directory, hidden directory, symlinked parent, and entry cap.
+    const ignored_dir = try listImmediateFiles(arena, std.testing.allocator, plain_root, "ignored_dir", .{});
+    try std.testing.expect(ignored_dir.directory_excluded);
+    try std.testing.expectEqual(@as(usize, 0), ignored_dir.names.len);
+
+    const skipped_dir = try listImmediateFiles(arena, std.testing.allocator, plain_root, "node_modules", .{});
+    try std.testing.expect(skipped_dir.directory_excluded);
+
+    const link_parent = try listImmediateFiles(arena, std.testing.allocator, plain_root, "link_src", .{});
+    try std.testing.expect(link_parent.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), link_parent.names.len);
+
+    const capped = try listImmediateFiles(arena, std.testing.allocator, plain_root, "src", .{ .max_entries = 1 });
+    try std.testing.expect(capped.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), capped.names.len);
+
+    // Git repository: tracked ignored file stays visible, untracked ignored file stays excluded.
+    try tree.repo(arena, "repo", &.{.{ .path = "src/tracked_ignored.rs" }});
+    try tree.file("repo/.gitignore", "*_ignored.rs\n");
+    try tree.file("repo/src/tracked_ignored.rs", "tracked");
+    try tree.file("repo/src/untracked_ignored.rs", "ignored");
+    try tree.file("repo/src/branch_store.rs", "ok");
+    const repo_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "repo" });
+    const repo_files = try listImmediateFiles(arena, std.testing.allocator, repo_root, "src", .{});
+    try std.testing.expect(!repo_files.incomplete);
+    try std.testing.expect(!repo_files.directory_excluded);
+    try std.testing.expectEqual(@as(usize, 2), repo_files.names.len);
+    try std.testing.expectEqualStrings("branch_store.rs", repo_files.names[0]);
+    try std.testing.expectEqualStrings("tracked_ignored.rs", repo_files.names[1]);
+
+    // Nested git repository under a non-repo parent is excluded as a boundary.
+    try tree.repo(arena, "plain/nested_repo", &.{.{ .path = "src/branch_store.rs" }});
+    try tree.file("plain/nested_repo/src/branch_store.rs", "nested");
+    const nested = try listImmediateFiles(arena, std.testing.allocator, plain_root, "nested_repo/src", .{});
+    try std.testing.expect(nested.directory_excluded);
+    try std.testing.expectEqual(@as(usize, 0), nested.names.len);
+
+    // Malformed `.git` file under a nested directory fails closed.
+    try tree.file("plain/bad_git/.git", "not-a-gitdir-pointer\n");
+    try tree.file("plain/bad_git/branch_store.rs", "bad");
+    const bad_git = try listImmediateFiles(arena, std.testing.allocator, plain_root, "bad_git", .{});
+    try std.testing.expect(bad_git.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), bad_git.names.len);
+
+    // Oversized `.git/index` and tight scratch budget both fall back safely to incomplete.
+    const index_capped = try listImmediateFiles(arena, std.testing.allocator, repo_root, "src", .{ .max_index_bytes = 8 });
+    try std.testing.expect(index_capped.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), index_capped.names.len);
+
+    const scratch_capped = try listImmediateFiles(arena, std.testing.allocator, repo_root, "src", .{ .max_scratch_bytes = 64 });
+    try std.testing.expect(scratch_capped.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), scratch_capped.names.len);
 }

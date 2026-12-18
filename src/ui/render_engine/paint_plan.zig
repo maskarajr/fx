@@ -72,12 +72,16 @@ pub const FrameInvalidationReason = enum {
     shadow_feed_failure,
     diagnostic_wipe,
     reserved_gap_clear,
+    /// The screen shows another theme's colors, as when the `/theme` list
+    /// previews one: every row is drawn again, never kept, and a diff writes
+    /// only the cells whose colors changed.
+    screen_recolor,
 };
 
-pub fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
+fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
     return switch (reason) {
         .reserved_gap_clear => 0,
-        .external_clear, .toggle_command_output => 1,
+        .external_clear, .toggle_command_output, .screen_recolor => 1,
         .owned_band_change => 2,
         .viewport_reanchor => 2,
         .terminal_scroll => 3,
@@ -101,7 +105,7 @@ pub const FrameInvalidationRange = struct {
     bottom: u16,
 };
 
-pub const FrameInvalidationError = error{
+const FrameInvalidationError = error{
     TooManyFrameInvalidations,
 };
 
@@ -154,26 +158,9 @@ pub const FrameInvalidationSet = struct {
     pub fn isEmpty(self: FrameInvalidationSet) bool {
         return self.len == 0;
     }
-
-    pub fn requiresFullBand(self: FrameInvalidationSet, band: FrameBand) bool {
-        if (band.isEmpty()) return false;
-        for (self.ranges()) |range| {
-            if (range.bottom >= band.top and range.top <= band.bottom) return true;
-        }
-        return false;
-    }
-
-    pub fn dominantReason(self: FrameInvalidationSet) ?FrameInvalidationReason {
-        if (self.len == 0) return null;
-        var reason = self.items[0].reason;
-        for (self.ranges()[1..]) |range| {
-            reason = moreSevereFrameInvalidation(reason, range.reason);
-        }
-        return reason;
-    }
 };
 
-pub const FrameRepaintWindowOptions = struct {
+const FrameRepaintWindowOptions = struct {
     include_transcript: bool = true,
     retained_transcript_band: FrameBand = FrameBand.empty(.transcript),
 };
@@ -272,6 +259,13 @@ pub const FrameRepaintWindow = struct {
             removeRangeAt(&self.set, i);
         }
         _ = self.set.appendOrCollapse(merged);
+        // The ranges go down the screen: the frame paints them in this
+        // order, and callers read the first as its top row and the last as
+        // its bottom (`terminal_diff.lastRepaintRow`).
+        var at: usize = self.set.len -| 1;
+        while (at > 0 and self.set.items[at].top < self.set.items[at - 1].top) : (at -= 1) {
+            std.mem.swap(FrameInvalidationRange, &self.set.items[at], &self.set.items[at - 1]);
+        }
     }
 
     fn appendInvalidationRange(
@@ -323,7 +317,7 @@ pub const FooterPaintResult = struct {
     cursor_col: u16,
 };
 
-pub const PaintPlanError = error{
+const PaintPlanError = error{
     InvalidPaintPlan,
     InvalidTerminalDimensions,
     TerminalTooSmall,
@@ -413,7 +407,7 @@ pub const PaintPlan = struct {
     }
 };
 
-pub fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: CellOwner, allow_empty: bool) PaintPlanError!void {
+fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: CellOwner, allow_empty: bool) PaintPlanError!void {
     if (band.owner != expected_owner) return error.InvalidBand;
     if (band.isEmpty()) {
         if (allow_empty) return;
@@ -423,7 +417,7 @@ pub fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: Cel
     if (band.bottom > layout.rows) return error.InvalidBand;
 }
 
-pub fn bandsOverlap(a: FrameBand, b: FrameBand) bool {
+fn bandsOverlap(a: FrameBand, b: FrameBand) bool {
     if (a.isEmpty() or b.isEmpty()) return false;
     return a.bottom >= b.top and b.bottom >= a.top;
 }
@@ -432,7 +426,7 @@ fn rejectBandOverlap(a: FrameBand, b: FrameBand) PaintPlanError!void {
     if (bandsOverlap(a, b)) return error.BandOverlap;
 }
 
-pub fn validateFooterBand(layout: Layout, footer: footer_layout.FooterRows, band: FrameBand) PaintPlanError!void {
+fn validateFooterBand(layout: Layout, footer: footer_layout.FooterRows, band: FrameBand) PaintPlanError!void {
     if (band.isEmpty()) {
         if (footer.total_rows != 0) return error.InvalidBand;
         return;
@@ -446,7 +440,7 @@ pub fn validateInvalidationRange(plan: PaintPlan, range: FrameInvalidationRange)
     if (range.bottom > plan.layout.rows) return error.InvalidInvalidationRange;
     switch (range.reason) {
         .diagnostic_wipe, .reserved_gap_clear, .terminal_scroll, .viewport_reanchor => return,
-        .resize, .owned_band_change, .external_clear, .toggle_command_output, .partial_write, .shadow_feed_failure => {},
+        .resize, .owned_band_change, .external_clear, .toggle_command_output, .partial_write, .shadow_feed_failure, .screen_recolor => {},
     }
     if (invalidationIntersectsOwnedBand(plan, range)) return;
     return error.InvalidInvalidationRange;
@@ -544,7 +538,7 @@ fn includeBand(top: *u16, bottom: *u16, band: FrameBand) void {
     if (band.bottom > bottom.*) bottom.* = band.bottom;
 }
 
-pub fn validateCursor(layout: Layout, cursor: FrameCursorTarget) PaintPlanError!void {
+fn validateCursor(layout: Layout, cursor: FrameCursorTarget) PaintPlanError!void {
     if (!cursor.visible) return;
     if (cursor.row == 0 or cursor.row > layout.rows) return error.CursorOutOfBounds;
     if (cursor.col == 0 or cursor.col > layout.cols) return error.CursorOutOfBounds;
@@ -641,6 +635,26 @@ test "active repaint window can exclude retained transcript rows" {
     try std.testing.expectEqual(@as(u16, 12), active.ranges()[1].top);
     try std.testing.expectEqual(@as(u16, 16), active.ranges()[1].bottom);
     try active.validate(plan);
+}
+
+test "repaint window ranges go down the screen when an invalidation merges into an earlier band" {
+    // The transcript band's invalidation merges into its range after the
+    // lower bands were added; the frame paints its ranges in this order, so
+    // they must go down the screen.
+    var plan = validPlan();
+    plan.transcript_band = .{ .top = 4, .bottom = 8, .owner = .transcript };
+    plan.activity = .{ .transient_row = .{ .row = 10, .gap_above_rows = 1 } };
+    plan.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
+    plan.footer.top = 12;
+    plan.footer_band = .{ .top = 12, .bottom = 16, .owner = .footer };
+    try plan.invalidation.append(.{ .reason = .external_clear, .top = 4, .bottom = 8 });
+
+    const window = FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true });
+    try std.testing.expectEqual(@as(u8, 3), window.set.len);
+    try std.testing.expectEqual(@as(u16, 4), window.ranges()[0].top);
+    try std.testing.expectEqual(@as(u16, 10), window.ranges()[1].top);
+    try std.testing.expectEqual(@as(u16, 12), window.ranges()[2].top);
+    try window.validate(plan);
 }
 
 test "active repaint window clips broad invalidation below preserved rows" {

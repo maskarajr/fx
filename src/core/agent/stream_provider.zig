@@ -1,21 +1,28 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const observation = @import("runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const model_provider = @import("../config/model_provider.zig");
-const credential_authority = @import("../auth/credential_authority.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
+const request_deadlines = @import("../../gateway/request_deadlines.zig");
+const secret = @import("../auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
 /// Transport parser callback shapes. Provider boundaries expose `EventSink`;
 /// concrete reducers may use these adapters internally.
 pub const StreamCallback = *const fn (ctx: *anyopaque, chunk: []const u8) void;
+pub const ReasoningStartCallback = *const fn (ctx: *anyopaque) void;
+/// A streamed tool call's id and its arguments so far, which may stop
+/// anywhere. Both are borrowed for the call only.
+pub const ToolInputProgressCallback = *const fn (ctx: *anyopaque, id: []const u8, arguments: []const u8) void;
 pub const ToolStartCallback = *const fn (
     ctx: *anyopaque,
     tool_id: []const u8,
@@ -23,6 +30,8 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// A provider-run call with its final result, borrowed for the call only.
+pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
     content_delta: []const u8,
@@ -33,8 +42,26 @@ pub const Event = union(enum) {
         label: ?[]const u8 = null,
         /// Complete arguments borrowed only for synchronous event delivery.
         arguments_json: ?[]const u8 = null,
+        /// True when the adapter synthesized an early request notice without a
+        /// separate wire start event (standalone AI Gateway `tool-call` or
+        /// Chat Completions tool deltas).
+        early_request: bool = false,
     },
     tool_input_delta: []const u8,
+    /// The arguments a streamed tool call has so far, by its id, so a row
+    /// can name what the call is for before it is complete. Borrowed only
+    /// for synchronous event delivery.
+    tool_input_progress: struct {
+        id: []const u8,
+        arguments: []const u8,
+    },
+    /// A call the provider ran whose final result streamed in, while the
+    /// reply may still stream text after it. Borrowed only for synchronous
+    /// event delivery.
+    provider_tool_result: types.ToolCall,
+    /// The provider began a reasoning block. It carries no text, so it also
+    /// comes for reasoning the provider encrypts or redacts.
+    reasoning_started,
 };
 
 pub const EventSink = struct {
@@ -56,8 +83,16 @@ pub const EventSink = struct {
         fromContext(context).emit(.{ .reasoning_delta = chunk });
     }
 
+    pub fn onReasoningStart(context: *anyopaque) void {
+        fromContext(context).emit(.reasoning_started);
+    }
+
     pub fn onToolInputChunk(context: *anyopaque, chunk: []const u8) void {
         fromContext(context).emit(.{ .tool_input_delta = chunk });
+    }
+
+    pub fn onToolInputProgress(context: *anyopaque, id: []const u8, arguments: []const u8) void {
+        fromContext(context).emit(.{ .tool_input_progress = .{ .id = id, .arguments = arguments } });
     }
 
     pub fn onToolStart(
@@ -68,6 +103,20 @@ pub const EventSink = struct {
         arguments_json: ?[]const u8,
     ) void {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
+    }
+
+    pub fn onEarlyToolStart(
+        context: *anyopaque,
+        id: []const u8,
+        name: []const u8,
+        label: ?[]const u8,
+        arguments_json: ?[]const u8,
+    ) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = true } });
+    }
+
+    pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
+        fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {
@@ -91,6 +140,8 @@ pub const Admission = struct {
 /// Core uses it to distinguish safe retries from potentially billed delivery.
 pub const DeliveryCertainty = struct {
     state: std.atomic.Value(State) = .init(.definitely_unsent),
+    /// Asked by `beginDelivery` each time the request is about to leave; false keeps it from leaving.
+    gate: ?DeliveryGate = null,
 
     pub const State = enum(u8) {
         definitely_unsent,
@@ -105,9 +156,41 @@ pub const DeliveryCertainty = struct {
         self.state.store(.possibly_sent, .seq_cst);
     }
 
+    /// The request is about to leave, right before its first byte: asks the gate, and when it lets the request
+    /// go, marks it as one that may have reached its provider. False when the gate refused; the caller then
+    /// sends nothing and ends the call as cancelled.
+    pub fn beginDelivery(self: *DeliveryCertainty) bool {
+        if (self.gate) |gate| {
+            if (!gate.may_send_fn(gate.context)) return false;
+        }
+        self.markPossiblySent();
+        return true;
+    }
+
+    /// The client judged that the attempt `beginDelivery` let go never reached the provider, and sends the
+    /// request again: tells the gate. The state stays `possibly_sent`, which a resend keeps.
+    pub fn withdrawDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.withdraw_fn) |withdraw| withdraw(gate.context);
+    }
+
+    /// A response byte came back: the provider has the request. Tells the gate.
+    pub fn confirmDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.confirm_fn) |confirm| confirm(gate.context);
+    }
+
     pub fn load(self: *const DeliveryCertainty) State {
         return self.state.load(.seq_cst);
     }
+};
+
+/// The host's say on whether a request may leave (`DeliveryCertainty.beginDelivery`).
+const DeliveryGate = struct {
+    context: *anyopaque,
+    may_send_fn: *const fn (context: *anyopaque) bool,
+    withdraw_fn: ?*const fn (context: *anyopaque) void = null,
+    confirm_fn: ?*const fn (context: *anyopaque) void = null,
 };
 
 /// Selects the layer that owns retries for a provider request.
@@ -126,6 +209,15 @@ pub const NetworkFailureCause = enum {
     /// The stream produced no bytes past the stall threshold. Positive
     /// evidence that this exchange is dead; restarting it is the recovery.
     stream_stalled,
+    /// The server answered, but an event in its stream was not JSON, as if
+    /// damaged on the way. Resent a few times; a server that keeps sending
+    /// one ends the turn.
+    unreadable_reply,
+    /// The OS returned an error code that Zig has no name for, which it
+    /// reports as `error.Unexpected`; `/trace` names the code
+    /// (`src/core/shared/os_errors.zig`). Its cause is not known, so it is
+    /// resent a few times, and a request that keeps getting one ends the turn.
+    unnamed_os_error,
 };
 
 /// Stable native transport evidence consumed by model recovery policy.
@@ -135,10 +227,83 @@ pub const NetworkFailureEvidence = struct {
     delivery: DeliveryCertainty.State,
 };
 
+/// A wait that a custom connection's own bound ended, and the bound that
+/// applied. `connection` is the connection's name in settings and is borrowed
+/// only until the attempt's failure is handled.
+pub const ExpiredWait = struct {
+    wait: request_deadlines.Wait,
+    connection: []const u8,
+    bound_ms: u64,
+};
+
 pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
+    expired_wait: ?ExpiredWait = null,
+    /// The adapter's words for a connection it could not make, such as a
+    /// gateway on this machine that is not running, so the person is not
+    /// told that the network is down. Borrowed until the attempt's failure is
+    /// handled.
+    unreachable_text: ?[]const u8 = null,
+    /// A request that a stop ended after its reply's finish, with the price
+    /// that reply confirmed, so fx can still record it. Only AI Gateway's
+    /// native transport sets it; the host transport returns such a reply.
+    stopped_receipt: ?session_usage.Receipt = null,
 };
+
+/// The words that name the connection, the bound, and the setting to raise,
+/// written to `buf`: the retry status shows them, and the failure text
+/// starts with them. Null for a wait that has no such words yet, and when
+/// they do not fit `buf`. A connection's name holds only letters, digits,
+/// `_`, and `-` (`configured_provider.validate_id`), so they are
+/// terminal-safe.
+pub fn expiredWaitCause(buf: []u8, expired: ExpiredWait) ?[]const u8 {
+    if (expired.wait != .awaiting_head) return null;
+    var bound_buf: [32]u8 = undefined;
+    const bound = if (expired.bound_ms % 1000 == 0)
+        fmt_rt.bufPrint(&bound_buf, "{d} s", .{expired.bound_ms / 1000}) catch return null
+    else
+        fmt_rt.bufPrint(&bound_buf, "{d} ms", .{expired.bound_ms}) catch return null;
+    return fmt_rt.bufPrint(
+        buf,
+        "{s} did not send a first response within {s}; raise {s}",
+        .{ expired.connection, bound, expired.wait.setting() },
+    ) catch null;
+}
+
+/// The failure text: `expiredWaitCause` and where the setting lives. Null
+/// when `expiredWaitCause` is, so the caller falls back to the error's own
+/// name.
+pub fn expiredWaitDiagnostic(expired: ExpiredWait) ?types.ModelFailureDiagnostic {
+    var cause_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const cause = expiredWaitCause(&cause_buf, expired) orelse return null;
+    var text_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const text = fmt_rt.bufPrint(&text_buf, "{s} for this connection in settings", .{cause}) catch return null;
+    return types.ModelFailureDiagnostic.init(text);
+}
+
+test "the retry status and the failure text name a first response that ran out in the same words" {
+    const expired: ExpiredWait = .{ .wait = .awaiting_head, .connection = "local", .bound_ms = 120_000 };
+    var cause_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const cause = expiredWaitCause(&cause_buf, expired) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("local did not send a first response within 120 s; raise timeouts.first_response_ms", cause);
+    const failure = expiredWaitDiagnostic(expired) orelse return error.TestExpectedNamedWait;
+    try std.testing.expect(std.mem.startsWith(u8, failure.view(), cause));
+
+    var small_buf: [16]u8 = undefined;
+    try std.testing.expect(expiredWaitCause(&small_buf, expired) == null);
+    try std.testing.expect(expiredWaitCause(&cause_buf, .{ .wait = .streaming, .connection = "local", .bound_ms = 30_000 }) == null);
+}
+
+test "a connection whose first response ran out is named with its setting and bound" {
+    const default_bound = expiredWaitDiagnostic(.{ .wait = .awaiting_head, .connection = "local", .bound_ms = 120_000 }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("local did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings", default_bound.view());
+
+    const user_bound = expiredWaitDiagnostic(.{ .wait = .awaiting_head, .connection = "ollama", .bound_ms = 500 }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("ollama did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings", user_bound.view());
+
+    try std.testing.expect(expiredWaitDiagnostic(.{ .wait = .connecting, .connection = "local", .bound_ms = 30_000 }) == null);
+}
 
 /// Gives a cooperative single-threaded host a chance to publish UI and runtime
 /// state while provider transport remains pending.
@@ -150,6 +315,56 @@ pub const CooperativePulse = struct {
         try self.run(self.ctx);
     }
 };
+
+/// Whether the turn was cancelled, read after one run of `cooperative_pulse`.
+/// A one-thread host, such as the browser terminal, learns of a cancel such
+/// as `abort()` only in its pulse, and a host call such as a workspace
+/// `shell.run` waits with no pulse. So every check that decides whether work
+/// goes on after such a wait, a request about to open or the next tool call,
+/// runs the pulse first. A turn already cancelled stays cancelled whatever a
+/// pulse does, so it gets no pulse: an error from a host's pulse after its
+/// cancel would fail a turn that is already cancelled.
+pub fn cancelledAfterPulse(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?CooperativePulse) anyerror!bool {
+    if (cancel_flag.load(.seq_cst)) return true;
+    if (cooperative_pulse) |callback| try callback.pulse();
+    return cancel_flag.load(.seq_cst);
+}
+
+test "a cancel the pulse learns of counts, and a host with no pulse reads the flag alone" {
+    const CancellingPulse = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            self.cancel_flag.store(true, .seq_cst);
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expect(!try cancelledAfterPulse(&cancel_flag, null));
+    var pulse: CancellingPulse = .{ .cancel_flag = &cancel_flag };
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = CancellingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 1), pulse.runs);
+    // The Node addon's cancel comes from another thread, with no pulse.
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
+}
+
+test "a turn already cancelled counts as cancelled with no pulse" {
+    const FailingPulse = struct {
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            return error.TestPulseAfterCancel;
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    var pulse: FailingPulse = .{};
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = FailingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 0), pulse.runs);
+}
 
 pub const VisionMode = enum {
     unavailable,
@@ -206,6 +421,10 @@ pub const RequestData = struct {
     model: []const u8,
     instructions: []const types.ChatMessage = &.{},
     messages: []const types.ChatMessage,
+    /// This turn's messages so far, borrowed. Compaction can take some of
+    /// them out of `messages`; a reply's calls still may not take their ids
+    /// (`src/gateway/tool_call_ids.zig` ReplyIds).
+    current_turn_messages: []const types.ChatMessage = &.{},
     tools: ToolSelection = .{},
     tool_choice: types.ToolChoice,
     vision_mode: VisionMode = .unavailable,
@@ -278,7 +497,7 @@ pub fn carryContextNotes(arena: Allocator, messages: []const types.ChatMessage) 
                 }
                 const bytes = if (message.content) |content| content.len else 0;
                 debug_trace.logf("agent", "context_note_sent_alone reason=no_tool_result_or_user_message_before_it bytes={d}", .{bytes});
-                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content });
+                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content, .request_source = message.request_source });
                 continue;
             };
             const result = &carried.items[index];
@@ -405,18 +624,38 @@ test "the messages lane takes no system message" {
     }, &.{.{ .role = .user, .content = "question" }}));
 }
 
+/// Which agent of a session sends a request, for the provider's trace headers.
+pub const AgentTrace = struct {
+    kind: Kind,
+    /// A subagent's parent session id, borrowed for the request.
+    parent_session_id: ?[]const u8 = null,
+
+    pub const Kind = enum { main, subagent };
+};
+
 /// Borrowed typed request. Providers own validation, wire serialization,
 /// endpoint selection, headers, HTTP, and stream reduction.
 pub const ModelRequest = struct {
     observer: ?*observation.Observer = null,
     parent_call_id: ?[]const u8 = null,
     purpose: observation.ModelPurpose = .agent,
+    /// The first step of a main turn the person started: its request, its
+    /// resends, and a compaction that makes room for it. False for every
+    /// request fx sends on its own, such as a later step, a subagent's, a
+    /// title, or a review.
+    starts_user_turn: bool = false,
     credential: types.CredentialLease,
     session_id: ?[]const u8 = null,
+    /// Null when the sending agent is unknown.
+    agent_trace: ?AgentTrace = null,
     model: []const u8,
     retry_count: usize,
     instructions: []const types.ChatMessage = &.{},
     messages: []const types.ChatMessage,
+    /// This turn's messages so far, borrowed. Compaction can take some of
+    /// them out of `messages`; a reply's calls still may not take their ids
+    /// (`src/gateway/tool_call_ids.zig` ReplyIds).
+    current_turn_messages: []const types.ChatMessage = &.{},
     tools: ToolSelection = .{},
     tool_choice: types.ToolChoice,
     vision_mode: VisionMode = .unavailable,
@@ -446,6 +685,7 @@ pub const ModelRequest = struct {
             .model = self.model,
             .instructions = self.instructions,
             .messages = self.messages,
+            .current_turn_messages = self.current_turn_messages,
             .tools = self.tools,
             .tool_choice = self.tool_choice,
             .vision_mode = self.vision_mode,
@@ -458,7 +698,7 @@ pub const ModelRequest = struct {
     }
 };
 
-pub const ResultOwnership = enum {
+const ResultOwnership = enum {
     borrowed,
     owned,
 };
@@ -490,7 +730,16 @@ pub const FailureKind = enum {
             .bad_gateway => .bad_gateway,
             .service_unavailable => .unavailable,
             .gateway_timeout => .gateway_timeout,
-            else => .provider_error,
+            else => if (types.isRetryableServerStatus(@backingInt(status))) .server_error else .provider_error,
+        };
+    }
+
+    /// Whether the same request can succeed later: a rate limit or a failure
+    /// on the provider's side. Every other kind fails the same way again.
+    pub fn resendable(self: FailureKind) bool {
+        return switch (self) {
+            .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
+            .invalid_request, .unauthorized, .forbidden, .request_too_large, .quota_exhausted, .provider_error => false,
         };
     }
 };
@@ -507,11 +756,133 @@ pub const Completed = struct {
 
 pub const Failure = struct {
     kind: FailureKind,
+    daily_limit: bool = false,
+    /// No request on this credential can work until the person changes the
+    /// account or credential, as `detail` says, such as a plan the account
+    /// lacks. A wait to resend cannot help and would block the `/provider`
+    /// switch that fixes it, so the turn ends on the provider's message.
+    needs_account_change: bool = false,
     detail: ?[]u8 = null,
+    interactive_detail: ?[]u8 = null,
     diagnostics: FailureDiagnostics = .{},
     retry_after_seconds: ?u64 = null,
+    /// The provider's own waits before each resend of this failure, in
+    /// order, in place of fx's backoff; their count caps the resends. Static
+    /// data, never freed. Null keeps fx's backoff.
+    resend_waits_ms: ?[]const u32 = null,
+    /// The response's own status, so messages name the code it sent.
+    http_status: ?std.http.Status = null,
+    /// The connection gets a new credential on its next send (a custom
+    /// connection whose token comes from its command helper), so a 401 replay
+    /// needs no stored-credential renewal.
+    renews_credential_on_replay: bool = false,
     ownership: ResultOwnership = .borrowed,
 };
+
+/// Whether the provider refused the request as longer than the model's
+/// context window, in any family's wording.
+///
+/// The phrases match anywhere in the detail, because only OpenAI-style bodies
+/// carry `code: "context_length_exceeded"`. Gateway, Anthropic and xAI send
+/// only text, and a Gateway multi-attempt body holds it only under
+/// `providerAttempts[].error`. So a rare refusal for another cause that quotes
+/// one of these phrases counts as an overflow: the main request compacts once
+/// and retries, and the compactor sends up to three smaller requests.
+pub fn isContextOverflow(failure: Failure) bool {
+    if (failure.kind == .request_too_large) return true;
+    if (failure.kind != .invalid_request) return false;
+    const detail = failure.detail orelse return false;
+    inline for (.{
+        "context_length_exceeded",
+        "exceeds the context window",
+        "exceeded the context window",
+        "maximum context length",
+        "maximum prompt length",
+        "input is too long",
+        "prompt is too long",
+        "too many input tokens",
+    }) |needle| {
+        if (text_utils.containsIgnoreCase(detail, needle)) return true;
+    }
+    return false;
+}
+
+/// What tells whether a refusal that names no cause refused the request's length.
+const LengthEvidence = struct {
+    /// The error body gives no reason (`gateway_error_format.namesNoCause`).
+    names_no_cause: bool,
+    /// The catalog gives the model no context window.
+    window_unknown: bool,
+    request_bytes: usize,
+    /// The size of the last request this provider and model took, if known.
+    last_taken_bytes: ?usize,
+    /// Images the model has not taken before, a likelier cause.
+    untried_images: usize = 0,
+    out_of_credits: bool = false,
+};
+
+/// Whether a 400 that names no cause most likely refused the request's
+/// length: fx does not know the model's context window, and the request is
+/// larger than the last one the model took. Some providers refuse an
+/// overlong request with a bare "Bad Request", which `isContextOverflow`
+/// cannot tell.
+pub fn refusedForLength(failure: Failure, evidence: LengthEvidence) bool {
+    if (failure.kind != .invalid_request or failure.daily_limit or failure.needs_account_change) return false;
+    if (!evidence.names_no_cause) return false;
+    if (!evidence.window_unknown or evidence.untried_images > 0 or evidence.out_of_credits) return false;
+    const taken = evidence.last_taken_bytes orelse return false;
+    return evidence.request_bytes > taken;
+}
+
+test "a bare refusal counts as too long only when it outgrew what the model took and its window is unknown" {
+    const bare: Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
+    const grown: LengthEvidence = .{ .names_no_cause = true, .window_unknown = true, .request_bytes = 600_000, .last_taken_bytes = 450_000 };
+    try std.testing.expect(refusedForLength(bare, grown));
+
+    var gave_a_reason = grown;
+    gave_a_reason.names_no_cause = false;
+    try std.testing.expect(!refusedForLength(bare, gave_a_reason));
+
+    var not_grown = grown;
+    not_grown.request_bytes = 450_000;
+    try std.testing.expect(!refusedForLength(bare, not_grown));
+    var nothing_taken = grown;
+    nothing_taken.last_taken_bytes = null;
+    try std.testing.expect(!refusedForLength(bare, nothing_taken));
+    var window_known = grown;
+    window_known.window_unknown = false;
+    try std.testing.expect(!refusedForLength(bare, window_known));
+    var new_images = grown;
+    new_images.untried_images = 1;
+    try std.testing.expect(!refusedForLength(bare, new_images));
+    var no_credits = grown;
+    no_credits.out_of_credits = true;
+    try std.testing.expect(!refusedForLength(bare, no_credits));
+
+    // Refusals with a cause of their own.
+    for ([_]FailureKind{ .unauthorized, .forbidden, .rate_limited, .quota_exhausted, .server_error, .provider_error }) |kind| {
+        try std.testing.expect(!refusedForLength(.{ .kind = kind }, grown));
+    }
+    try std.testing.expect(!refusedForLength(.{ .kind = .invalid_request, .daily_limit = true }, grown));
+    try std.testing.expect(!refusedForLength(.{ .kind = .invalid_request, .needs_account_change = true }, grown));
+}
+
+test "a context overflow is recognized in each family's words, and nothing else is" {
+    const overflows = [_][]const u8{
+        "{\"error\":{\"code\":\"context_length_exceeded\"}}",
+        "AI_APICallError: input exceeds the context window",
+        "This model's maximum prompt length is 1000000 but the request contains 1003383 tokens.",
+        "AI_APICallError: prompt is too long: 1077372 tokens > 1000000 maximum",
+        "This model's maximum context length is 128000 tokens.",
+    };
+    for (overflows) |detail| {
+        try std.testing.expect(isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(detail) }));
+    }
+    try std.testing.expect(isContextOverflow(.{ .kind = .request_too_large }));
+    try std.testing.expect(!isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast("invalid tool schema") }));
+    try std.testing.expect(!isContextOverflow(.{ .kind = .invalid_request }));
+    try std.testing.expect(!isContextOverflow(.{ .kind = .rate_limited, .detail = @constCast("context_length_exceeded") }));
+}
 
 pub const Result = union(enum) {
     completed: Completed,
@@ -525,9 +896,11 @@ pub const Result = union(enum) {
                 var copy = Result{ .failed = failure };
                 copy.failed.ownership = .owned;
                 copy.failed.detail = null;
+                copy.failed.interactive_detail = null;
                 copy.failed.diagnostics = .{};
                 errdefer copy.deinit(alloc);
                 if (failure.detail) |value| copy.failed.detail = try alloc.dupe(u8, value);
+                if (failure.interactive_detail) |value| copy.failed.interactive_detail = try alloc.dupe(u8, value);
                 if (failure.diagnostics.schema) |value| copy.failed.diagnostics.schema = try alloc.dupe(u8, value);
                 if (failure.diagnostics.request_shape) |value| copy.failed.diagnostics.request_shape = try alloc.dupe(u8, value);
                 return copy;
@@ -537,7 +910,7 @@ pub const Result = union(enum) {
                 copy.completed.ownership = .owned;
                 const dst = &copy.completed.completion;
                 const src = completed.completion;
-                const strings = .{ "content", "generation_id", "resolved_provider", "provider_failure_detail", "provider_state_json" };
+                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "routed_model", "provider_failure_detail", "provider_state_json" };
                 inline for (strings) |field| @field(dst, field) = null;
                 dst.tool_calls = &.{};
                 errdefer copy.deinit(alloc);
@@ -551,20 +924,26 @@ pub const Result = union(enum) {
     }
 
     /// Providers mark allocated response fields as `owned`; test and embedded
-    /// providers may return stable borrowed fields instead.
+    /// providers may return stable borrowed fields instead. A failure's detail
+    /// is the provider's own words until a transport masks it, and a cancel
+    /// or deadline can drop it before, so it is freed wiped.
     pub fn deinit(self: *Result, alloc: Allocator) void {
         switch (self.*) {
             .completed => |completed| if (completed.ownership == .owned) {
                 if (completed.completion.content) |content| alloc.free(@constCast(content));
                 if (completed.completion.generation_id) |id| alloc.free(@constCast(id));
                 if (completed.completion.resolved_provider) |provider| alloc.free(@constCast(provider));
+                if (completed.completion.served_model) |model| alloc.free(@constCast(model));
+                if (completed.completion.routed_model) |model| alloc.free(@constCast(model));
                 types.freeToolCallSlice(alloc, @constCast(completed.completion.tool_calls));
-                if (completed.completion.provider_failure_detail) |detail| alloc.free(@constCast(detail));
+                if (completed.completion.provider_failure_detail) |detail| secret.zeroAndFree(alloc, @constCast(detail));
                 if (completed.completion.provider_state_json) |state| alloc.free(@constCast(state));
             },
             .failed => |failure| if (failure.ownership == .owned) {
-                if (failure.detail) |detail| alloc.free(detail);
-                if (failure.diagnostics.schema) |schema| alloc.free(schema);
+                if (failure.detail) |detail| secret.zeroAndFree(alloc, detail);
+                if (failure.interactive_detail) |detail| secret.zeroAndFree(alloc, detail);
+                // A schema copies names from the provider's error body.
+                if (failure.diagnostics.schema) |schema| secret.zeroAndFree(alloc, schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
             },
         }
@@ -640,6 +1019,49 @@ test "owned failure copies preserve diagnostics after source teardown and alloca
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Copy.check, .{});
 }
 
+test "an owned failure wipes its schema diagnostic before it frees it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result: Result = .{ .failed = .{
+        .kind = .invalid_request,
+        .diagnostics = .{ .schema = try alloc.dupe(u8, "path=SECRET_MARK received=SECRET_MARK") },
+        .ownership = .owned,
+    } };
+    result.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "an owned failure wipes its interactive detail before it frees it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result: Result = .{ .failed = .{
+        .kind = .unauthorized,
+        .interactive_detail = try alloc.dupe(u8, "refused SECRET_MARK"),
+        .ownership = .owned,
+    } };
+    result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), scan.released);
+    try scan.expectWiped();
+}
+
+test "an owned result wipes the unmasked failure detail a cancel or deadline drops" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var failed: Result = .{ .failed = .{
+        .kind = .unauthorized,
+        .detail = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused SECRET_MARK\"}}"),
+        .ownership = .owned,
+    } };
+    failed.deinit(alloc);
+    var completed: Result = .{ .completed = .{
+        .completion = .{ .finish_reason = .provider_error, .provider_failure_detail = try alloc.dupe(u8, "invalid_api_key: refused SECRET_MARK") },
+        .ownership = .owned,
+    } };
+    completed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), scan.released);
+    try scan.expectWiped();
+}
+
 pub inline fn failResult(err: anytype) @TypeOf(err)!Result {
     return @errorCast(failResultDynamic(err));
 }
@@ -666,17 +1088,90 @@ pub const BuildRequestFn = *const fn (
     request: RequestData,
 ) anyerror![]u8;
 
+/// A provider that continued after its last tool returned kept two history
+/// messages in one reply. Both projections belong to the turn arena.
+pub const TerminalReplay = struct {
+    step: types.ProviderReplay,
+    reply: ?types.ProviderReplay = null,
+    step_end: usize,
+    reply_start: usize,
+};
+
 pub const Provider = struct {
     /// When set, context must remain valid until every in-flight `stream` returns.
     context: ?*anyopaque = null,
     stream_fn: StreamFn,
+    /// The provider's name in `/trace`, such as `google` or a custom
+    /// connection's id. `provider_set.Set.select` sets it; empty for a
+    /// provider no set chose, such as a test fake.
+    trace_name: []const u8 = "",
     /// Optional exact provider serializer used for request-capacity decisions.
     build_request_fn: ?BuildRequestFn = null,
     /// Pure provider-owned slicing when one reply becomes separate history units.
     project_replay_fn: ?*const fn (Allocator, ?types.ProviderReplay, []const types.ToolCall, bool, bool) anyerror!?types.ProviderReplay = null,
+    split_terminal_replay_fn: ?*const fn (Allocator, types.ProviderReplay, []const u8) anyerror!?TerminalReplay = null,
     /// The largest request body this provider's transport can carry, when it
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
+    /// Whose own on-demand compaction writes `model`'s compaction block
+    /// through this provider; null when none does.
+    provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold. A provider that also sets
+    /// `provider_compaction_fn` answers true for every model whose
+    /// compaction blocks it writes; unset, `bindsReasoning` reads that policy.
+    binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
+    /// A reply's provider replay parts, with its text, hold one whole
+    /// compaction block of the `expected` provider.
+    holds_compaction_block_fn: ?*const fn (alloc: Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool = null,
+    /// `model` takes a change of reasoning effort as a message in the
+    /// conversation through this provider (D106).
+    effort_updates_fn: ?*const fn (model: []const u8) bool = null,
+    /// OpenAI or Anthropic made `model`, in any form this provider names it
+    /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
+    from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+    /// The only effort levels this provider sends for `model`, known without
+    /// a model catalog, in the provider's order; none for a model that takes
+    /// none. Google's adapter fixes them in its code, and a custom
+    /// connection's settings declare them. Null when the provider reads them
+    /// from its catalog.
+    fixed_efforts_fn: ?*const fn (context: ?*anyopaque, model: []const u8) model_capabilities.ReasoningEffortOptions = null,
+
+    /// The levels `model` takes on this provider, when its adapter or its
+    /// settings fix them, so they are known without waiting for a catalog.
+    pub fn fixedEfforts(self: Provider, model: []const u8) ?model_capabilities.ReasoningEffortOptions {
+        const fixed = self.fixed_efforts_fn orelse return null;
+        return fixed(self.context, model);
+    }
+
+    pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
+        const made = self.from_openai_or_anthropic_fn orelse return false;
+        return made(model);
+    }
+
+    pub fn effortUpdates(self: Provider, model: []const u8) bool {
+        const takes = self.effort_updates_fn orelse return false;
+        return takes(model);
+    }
+
+    pub fn providerCompaction(self: Provider, model: []const u8) ?model_capabilities.ProviderCompaction {
+        const find = self.provider_compaction_fn orelse return null;
+        return find(model);
+    }
+
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold, so fx's own summary keeps no such reply.
+    pub fn bindsReasoning(self: Provider, model: []const u8) bool {
+        if (self.binds_reasoning_fn) |binds| return binds(model);
+        return self.providerCompaction(model) != null;
+    }
+
+    pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
+        const holds = self.holds_compaction_block_fn orelse return false;
+        return holds(alloc, expected, parts_json, text);
+    }
     /// Borrows unchanged payloads; projected payloads live in the caller's arena.
     pub fn projectReplay(self: Provider, arena: Allocator, replay: ?types.ProviderReplay, calls: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
         if (replay == null) return null;
@@ -806,6 +1301,12 @@ test "provider HTTP statuses classify into failure kinds" {
         .{ .bad_gateway, .bad_gateway },
         .{ .service_unavailable, .unavailable },
         .{ .gateway_timeout, .gateway_timeout },
+        .{ @as(std.http.Status, @fromBackingInt(507)), .server_error },
+        .{ @as(std.http.Status, @fromBackingInt(520)), .server_error },
+        .{ @as(std.http.Status, @fromBackingInt(524)), .server_error },
+        .{ @as(std.http.Status, @fromBackingInt(529)), .server_error },
+        .{ .not_implemented, .provider_error },
+        .{ .http_version_not_supported, .provider_error },
         .{ .not_found, .provider_error },
         .{ .conflict, .provider_error },
         .{ .ok, .provider_error },
@@ -834,6 +1335,10 @@ test "event sink callback adapters emit the matching events" {
     const on_reasoning: StreamCallback = EventSink.onReasoningChunk;
     on_reasoning(&sink, "thought");
     try std.testing.expectEqualStrings("thought", capture.last.?.reasoning_delta);
+
+    const on_reasoning_start: ReasoningStartCallback = EventSink.onReasoningStart;
+    on_reasoning_start(&sink);
+    try std.testing.expect(capture.last.? == .reasoning_started);
 
     const on_tool_input: StreamCallback = EventSink.onToolInputChunk;
     on_tool_input(&sink, "{\"a\"");
@@ -1029,4 +1534,42 @@ test "stream provider rejects non-system instructions before serialization" {
         try std.testing.expectEqual(error.InvalidProviderPrompt, err);
     }
     try std.testing.expectEqual(@as(usize, 0), builder.calls);
+}
+
+test "a provider's replies bind where its compaction policy compacts, unless it says which bind itself" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn compaction(model: []const u8) ?model_capabilities.ProviderCompaction {
+            return if (std.mem.startsWith(u8, model, "anthropic/")) .anthropic else null;
+        }
+        fn bindsAll(_: []const u8) bool {
+            return true;
+        }
+    };
+    const compacting: Provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction };
+    try std.testing.expect(compacting.bindsReasoning("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!compacting.bindsReasoning("google/gemini-3-flash"));
+    // A host that writes no compaction block says which replies bind itself.
+    const host: Provider = .{ .stream_fn = Policy.stream, .binds_reasoning_fn = Policy.bindsAll };
+    try std.testing.expect(host.bindsReasoning("google/gemini-3-flash"));
+    const neither: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.5"));
+}
+
+test "a provider says which models OpenAI or Anthropic made, and one that does not say claims none" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn anthropicOnly(model: []const u8) bool {
+            return std.mem.startsWith(u8, model, "anthropic/");
+        }
+    };
+    const said: Provider = .{ .stream_fn = Policy.stream, .from_openai_or_anthropic_fn = Policy.anthropicOnly };
+    try std.testing.expect(said.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+    try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-flash"));
+    const silent: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expect(!silent.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
 }

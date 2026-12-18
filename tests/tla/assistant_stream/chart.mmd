@@ -1,0 +1,63 @@
+%% Streamed assistant reply lifecycle in design_next_frame (StreamTail.tla).
+%% Combines row presentation (committed rows + provisional tail) with
+%% next-frame visibility (no timed word pacing or boundary delays) and
+%% language-gate preview staging.
+%% design_next_frame breaks no rule: check.sh finds every invariant true.
+stateDiagram-v2
+    state "Staging text in tail only (language check pending)" as Staging
+    state "Chunks buffered for the next writable frame" as Pending
+    state "Screen caught up (no queued steps)" as CaughtUp
+    state "Turn finished, every word committed" as Finished
+    state "Language rejected, tail cleared" as Rejected
+    state "Turn cancelled, queue dropped" as Cancelled
+
+    [*] --> Staging : reply starts under language check
+    [*] --> Pending : first chunk arrives without language check
+    Staging --> Staging : chunk arrives, or next frame shows all queued tail text
+    Staging --> CaughtUp : language check accepts with queue empty
+    Staging --> Pending : language check accepts while steps await next frame
+    Staging --> Rejected : language check rejects (nothing committed)
+    Staging --> Cancelled : you cancel (staged tail cleared)
+    Pending --> Pending : another chunk arrives before frame write
+    Pending --> CaughtUp : next writable frame or boundary flushes entire queue
+    CaughtUp --> Pending : next chunk arrives
+    CaughtUp --> CaughtUp : block/tool boundary passes, or old row scrolls up
+    CaughtUp --> Finished : reply ends and final rows commit
+    Pending --> Cancelled : you cancel (unshown steps dropped)
+    CaughtUp --> Cancelled : you cancel
+    Finished --> [*]
+    Rejected --> [*]
+    Cancelled --> [*]
+
+    note right of Pending : One Reveal drains all of Q at once; a boundary flushes Q immediately with no timer wait
+    note right of CaughtUp : Turn Finish commits final rows once Q is empty
+
+%% Rule breaks in the failing variants (check.sh proves each fails on its named rule):
+%% current-word-paced breaks NextFrameShowsAll. Shortest path (3 states):
+%%   start -> 2 chunks arrive -> Reveal holds back part of Q instead of showing all available text.
+%% mutant-delayed-reveal breaks NextFrameShowsAll. Shortest path (3 states):
+%%   start -> 2 chunks arrive -> artificial delay reveals fewer than Len(Q) steps.
+%% mutant-finish-ignores-tail breaks NoLossAtFinish. Shortest path (3 states):
+%%   start -> 1 word arrives into queue (tail-only step) -> Finish runs with queue non-empty and word unshown.
+%% mutant-boundary-skips-pending breaks BoundaryShowsPending. Shortest path (3 states):
+%%   start -> 1 word arrives into queue -> Boundary runs without flushing queued text first.
+%% mutant-reject-commits breaks NoRejectedCommit. Shortest path (3 states):
+%%   start under language check -> 1 word arrives -> gate rejects and commits the staged word.
+%% mutant-blank-handoff breaks RevealNeverShrinks. Shortest path (4 states):
+%%   shown word on screen -> next Reveal clears the screen to blank during handoff.
+%% mutant-duplicate-history breaks CommittedIsPrefixOfFinal. Shortest path (4 states):
+%%   start -> reply finishes -> Finish appends a duplicate committed row.
+%% current-lag breaks EveryWordVisible. Shortest path (2 states):
+%%   one word arrives on an open line and is held out of the screen.
+%% design-b breaks CommittedIsPrefixOfFinal. Shortest path (2 states):
+%%   an open mark and word commit speculatively before a closing mark or underline decides them.
+%% mutant-no-repair breaks NoUnfinalMark. Shortest path (2 states):
+%%   an unclosed open mark shows as a raw mark cell on the open line.
+%% mutant-tail-history breaks HistoryOnlyCommitted. Shortest path (8 states):
+%%   rows overflow ScreenRows and scrolling pushes a tail row into scrollback.
+%% mutant-commit-early breaks CommittedIsPrefixOfFinal. Shortest path (3 states):
+%%   a word and newline commit before an underline line turns it into a heading.
+%% mutant-never-commit breaks EndCommitsAll. Shortest path (2 states):
+%%   a lone token arrives at end of stream and remains in the tail uncommitted.
+%% mutant-drop-waiting breaks VisibleNeverShrinks. Shortest path (3 states):
+%%   a word arrives on the open line, then a newline moves it to waiting and drops it from screen.

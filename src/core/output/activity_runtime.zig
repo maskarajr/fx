@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const types = @import("../shared/types.zig");
 
 pub const ToolLifecyclePhase = enum {
@@ -7,7 +8,7 @@ pub const ToolLifecyclePhase = enum {
     terminal,
 };
 
-pub const CancellationPresentation = enum {
+const CancellationPresentation = enum {
     none,
     pending,
     tool_status,
@@ -18,6 +19,9 @@ const TurnCancellationState = struct {
     turn_id: u64,
     interrupted: bool = false,
     notice_presented: bool = false,
+    /// Whether the turn's own "Cancelled" line asks what fx can do
+    /// differently, as the cancel decided when it was kept.
+    asks: bool = true,
 };
 
 pub const ToolPresentationRecord = struct {
@@ -29,18 +33,45 @@ pub const ToolPresentationRecord = struct {
     cancellation_presentation: CancellationPresentation = .none,
     phase: ToolLifecyclePhase,
     focus_seq: u64,
+    /// The row's own line, owned, from the first status of the command the
+    /// call runs or follows (`fx session status`) until a new line of the
+    /// row's own replaces it: each status shows after it.
+    command_status_base: if (experiment_build.included) ?[]u8 else void = if (experiment_build.included) null else {},
+
+    /// Forgets the row's own line kept for a status: a new line of the
+    /// row's own replaces it, and the next status shows after the new one.
+    pub fn dropCommandStatusBase(self: *ToolPresentationRecord, alloc: std.mem.Allocator) void {
+        if (self.command_status_base) |base| alloc.free(base);
+        self.command_status_base = null;
+    }
+
+    /// Whether the row shows the call's end: the call ended, or the cancel
+    /// key showed it cancelled. A shown end never changes, so a late start,
+    /// progress, or name leaves the row as it is.
+    pub fn showsEnd(self: ToolPresentationRecord) bool {
+        return self.phase == .terminal or self.cancellation_presentation == .tool_status;
+    }
 };
 
 pub const ActivityProjection = union(enum) {
     pub const Tone = enum {
         thinking,
-        /// The thinking row's bullet and color without its blink, for a
-        /// status that is not the thinking row itself.
+        /// The thinking row's bullet, color, and blink with a still label,
+        /// for a status that is not the thinking row itself.
         live,
         neutral,
         warning,
         success,
         danger,
+
+        /// Whether a row in this tone blinks its bullet, so fx keeps drawing
+        /// frames for as long as it shows, even when its label never changes.
+        pub fn blinks(tone: Tone) bool {
+            return switch (tone) {
+                .thinking, .live => true,
+                .neutral, .warning, .success, .danger => false,
+            };
+        }
     };
 
     pub const TurnThinking = struct {
@@ -131,7 +162,7 @@ pub const FallbackRecord = struct {
     was_provisional: bool,
 };
 
-pub const StartAdmission = union(enum) {
+const StartAdmission = union(enum) {
     accepted,
     invalid_identity,
     finalized: u64,
@@ -139,11 +170,11 @@ pub const StartAdmission = union(enum) {
 
 const LifecycleContext = struct {
     pub fn hash(_: LifecycleContext, id: types.ToolLifecycleId) u64 {
-        return std.hash.Wyhash.hash(id.turn_id, id.call_id);
+        return id.hash();
     }
 
     pub fn eql(_: LifecycleContext, a: types.ToolLifecycleId, b: types.ToolLifecycleId) bool {
-        return a.turn_id == b.turn_id and std.mem.eql(u8, a.call_id, b.call_id);
+        return a.eql(b);
     }
 };
 
@@ -159,6 +190,10 @@ pub const ToolActivityState = struct {
     batch_finalized_turn_watermark: ?u64 = null,
     finalized_turn_watermark: u64 = 0,
     turn_cancellation: ?TurnCancellationState = null,
+    /// The last turn whose cancel the transcript shows, on a cancelled row or
+    /// on the turn's own line. It outlives the turn's records, which the
+    /// turn's committed end removes.
+    cancel_shown_turn_id: u64 = 0,
     next_focus_seq: u64 = 0,
 
     pub fn deinit(self: *ToolActivityState, alloc: std.mem.Allocator) void {
@@ -220,9 +255,7 @@ pub const ToolActivityState = struct {
         }
         var iterator = self.records.valueIterator();
         while (iterator.next()) |record_ptr| {
-            if (record_ptr.id.turn_id != id.turn_id or
-                std.mem.eql(u8, record_ptr.id.call_id, id.call_id))
-            {
+            if (record_ptr.id.turn_id != id.turn_id or record_ptr.id.eql(id)) {
                 continue;
             }
             switch (record_ptr.cancellation_presentation) {
@@ -255,8 +288,16 @@ pub const ToolActivityState = struct {
     pub fn markTurnCancellationPresented(
         self: *ToolActivityState,
         turn_id: u64,
+        asks: bool,
     ) void {
-        self.turn_cancellation = .{ .turn_id = turn_id };
+        self.turn_cancellation = .{ .turn_id = turn_id, .asks = asks };
+    }
+
+    /// Whether the line the turn's end writes for its cancel asks what fx
+    /// can do differently. A turn with no kept cancel asks, as before.
+    pub fn turnCancellationAsks(self: *const ToolActivityState, turn_id: u64) bool {
+        const cancellation = self.turn_cancellation orelse return true;
+        return cancellation.turn_id != turn_id or cancellation.asks;
     }
 
     pub fn markTurnInterrupted(
@@ -275,6 +316,15 @@ pub const ToolActivityState = struct {
         if (self.turn_cancellation) |*cancellation| {
             if (cancellation.turn_id == turn_id) cancellation.notice_presented = true;
         }
+        self.noteCancelShown(turn_id);
+    }
+
+    pub fn noteCancelShown(self: *ToolActivityState, turn_id: u64) void {
+        self.cancel_shown_turn_id = turn_id;
+    }
+
+    pub fn cancelShown(self: *const ToolActivityState, turn_id: u64) bool {
+        return turn_id != 0 and self.cancel_shown_turn_id == turn_id;
     }
 
     pub fn focusedRecord(
@@ -535,6 +585,9 @@ fn freeRecord(
 ) void {
     alloc.free(@constCast(record.id.call_id));
     if (record.tool_name) |tool_name| alloc.free(@constCast(tool_name));
+    if (comptime experiment_build.included) {
+        if (record.command_status_base) |base| alloc.free(base);
+    }
 }
 
 test "tool activity start admission describes invalid and finalized identities" {
