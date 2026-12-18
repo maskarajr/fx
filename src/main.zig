@@ -5670,9 +5670,13 @@ fn namesNonFolderRaw(path: []const u8) bool {
     @memcpy(buffer[0..trimmed.len], trimmed);
     buffer[trimmed.len] = if (comptime builtin.target.os.tag == .windows) '\\' else '/';
     buffer[trimmed.len + 1] = 0;
-    // Android x86_64 does not support the legacy access and mkdir syscalls.
-    const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&buffer), std.c.F_OK, 0);
-    return rc != 0 and std.posix.errno(rc) == .NOTDIR;
+    if (comptime builtin.target.os.tag == .windows) {
+        return windowsPathIsNonFolder(buffer[0 .. trimmed.len + 1 :0]);
+    } else {
+        // Android x86_64 does not support the legacy access and mkdir syscalls.
+        const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&buffer), std.c.F_OK, 0);
+        return rc != 0 and std.posix.errno(rc) == .NOTDIR;
+    }
 }
 
 test "FX_HOME is refused only when it is a file or a path through one" {
@@ -5698,18 +5702,65 @@ test "FX_HOME is refused only when it is a file or a path through one" {
     }
 }
 
+fn windowsPathIsNonFolder(path_z: [*:0]const u8) bool {
+    if (comptime builtin.target.os.tag != .windows) return false;
+    const kernel = struct {
+        extern "kernel32" fn GetFileAttributesW(name: [*:0]const u16) callconv(.winapi) u32;
+        extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+    };
+    var wide_buf: [std.Io.Dir.max_path_bytes + 2]u16 = undefined;
+    const wide = wideFromPath(&wide_buf, std.mem.span(path_z)) orelse return false;
+    const invalid: u32 = 0xffffffff;
+    const directory: u32 = 0x10;
+    const path_not_found: u32 = 3;
+    const invalid_name: u32 = 123;
+    const attrs = kernel.GetFileAttributesW(wide.ptr);
+    if (attrs != invalid) return attrs & directory == 0;
+    const err = kernel.GetLastError();
+    return err == path_not_found or err == invalid_name;
+}
+
+fn windowsCreateFolderPath(path: []const u8) void {
+    if (comptime builtin.target.os.tag != .windows) return;
+    const kernel = struct {
+        extern "kernel32" fn CreateDirectoryW(name: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) i32;
+    };
+    if (path.len == 0) return;
+    var end: usize = 1;
+    while (end <= path.len) : (end += 1) {
+        if (end != path.len and !isPathSeparator(path[end])) continue;
+        var wide_buf: [std.Io.Dir.max_path_bytes + 1]u16 = undefined;
+        const wide = wideFromPath(&wide_buf, path[0..end]) orelse return;
+        _ = kernel.CreateDirectoryW(wide.ptr, null);
+    }
+}
+
+fn wideFromPath(out: []u16, path: []const u8) ?[:0]u16 {
+    if (path.len + 1 > out.len) return null;
+    var converted: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+    if (path.len > converted.len) return null;
+    for (path, 0..) |byte, i| converted[i] = if (byte == '/') '\\' else byte;
+    const n = std.unicode.wtf8ToWtf16Le(out[0 .. out.len - 1], converted[0..path.len]) catch return null;
+    out[n] = 0;
+    return out[0..n :0];
+}
+
 /// Creates `path` and every folder above it that is missing. This runs before
 /// fx's I/O is set up, so it calls libc; a folder that already exists, or
 /// one fx can't create, is left for the first use to report.
 fn createFolderPathRaw(path: []const u8) void {
-    var buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
-    if (path.len == 0 or path.len >= buffer.len) return;
-    var end: usize = 1;
-    while (end <= path.len) : (end += 1) {
-        if (end != path.len and !isPathSeparator(path[end])) continue;
-        @memcpy(buffer[0..end], path[0..end]);
-        buffer[end] = 0;
-        _ = std.c.mkdirat(std.c.AT.FDCWD, @ptrCast(&buffer), 0o755);
+    if (comptime builtin.target.os.tag == .windows) {
+        windowsCreateFolderPath(path);
+    } else {
+        var buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+        if (path.len == 0 or path.len >= buffer.len) return;
+        var end: usize = 1;
+        while (end <= path.len) : (end += 1) {
+            if (end != path.len and !isPathSeparator(path[end])) continue;
+            @memcpy(buffer[0..end], path[0..end]);
+            buffer[end] = 0;
+            _ = std.c.mkdirat(std.c.AT.FDCWD, @ptrCast(&buffer), 0o755);
+        }
     }
 }
 
