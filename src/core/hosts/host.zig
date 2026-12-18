@@ -293,8 +293,8 @@ pub fn terminalSupportForOs(os_tag: std.Target.Os.Tag) TerminalSupport {
 pub fn nativeForOs(os_tag: std.Target.Os.Tag) Capabilities {
     return .{
         .process_control = os_tag != .windows and os_tag != .wasi,
-        .url_open = os_tag == .macos or os_tag == .linux,
-        .native_url_open = os_tag == .macos,
+        .url_open = os_tag == .macos or os_tag == .linux or os_tag == .windows,
+        .native_url_open = os_tag == .macos or os_tag == .windows,
         .terminal = terminalSupportForOs(os_tag),
     };
 }
@@ -305,7 +305,8 @@ pub fn operatingSystemText(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u
     if (comptime wasm.isTarget(builtin.target.cpu.arch)) {
         return wasm.operatingSystemText(alloc, builtin.target.os.tag);
     }
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+    if (comptime builtin.target.os.tag == .windows) return windowsOperatingSystemText(alloc);
+    if (comptime builtin.target.os.tag == .wasi) {
         return alloc.dupe(u8, @tagName(builtin.target.os.tag));
     }
 
@@ -372,8 +373,8 @@ test "native host capabilities expose process and URL support" {
 
     const windows = nativeForOs(.windows);
     try std.testing.expect(!windows.process_control);
-    try std.testing.expect(!windows.url_open);
-    try std.testing.expect(!windows.native_url_open);
+    try std.testing.expect(windows.url_open);
+    try std.testing.expect(windows.native_url_open);
     try std.testing.expectEqual(TerminalSupport.unsupported, windows.terminal);
 
     const wasi = nativeForOs(.wasi);
@@ -429,7 +430,39 @@ test "current host describes its operating system" {
     defer std.testing.allocator.free(text);
 
     try std.testing.expect(text.len > 0);
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+    if (comptime builtin.target.os.tag == .windows) {
+        try std.testing.expect(std.mem.startsWith(u8, text, "Windows "));
+        try std.testing.expect(text.len > "Windows ".len);
+    } else if (comptime builtin.target.os.tag == .wasi) {
         try std.testing.expectEqualStrings(@tagName(builtin.target.os.tag), text);
     }
+}
+
+const windows_version = if (builtin.target.os.tag == .windows) struct {
+    const OsVersionInfo = extern struct {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform_id: u32,
+        csd: [128]u16,
+    };
+
+    extern "ntdll" fn RtlGetVersion(info: *OsVersionInfo) callconv(.winapi) i32;
+
+    pub fn text(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        var info: OsVersionInfo = std.mem.zeroes(OsVersionInfo);
+        info.size = @sizeOf(OsVersionInfo);
+        if (RtlGetVersion(&info) != 0) return alloc.dupe(u8, "Windows");
+        return alloc.print("Windows {d}.{d}.{d}", .{ info.major, info.minor, info.build });
+    }
+} else struct {
+    pub fn text(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        return alloc.dupe(u8, "Windows");
+    }
+};
+
+fn windowsOperatingSystemText(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    if (comptime builtin.target.os.tag != .windows) return alloc.dupe(u8, "Windows");
+    return windows_version.text(alloc);
 }

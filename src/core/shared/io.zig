@@ -1376,7 +1376,9 @@ pub fn absolutePath(value: ?[]const u8) ?[]const u8 {
 /// The environment array libc holds now, valid only until the process next
 /// changes its environment.
 fn liveLibcEnviron() ?RawEnviron {
-    if (comptime !builtin.link_libc) return null;
+    // MinGW has no POSIX `environ` array. Windows reads the process environment
+    // block, and `getenvFromLibc` covers the C `getenv` path.
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return null;
     return @ptrCast(std.c.environ);
 }
 
@@ -2857,9 +2859,20 @@ fn windowsRealpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     if (marker == 3) return error.InputOutput;
     if (marker == 4) return error.BadPathName;
     if (marker == 5) return error.Unexpected;
-    var file = std.Io.Dir.openFileAbsolute(getIo(), path, .{}) catch |err| switch (err) {
+    // `openFileAbsolute` asserts an absolute path. Callers pass `.` and other
+    // relative paths, which POSIX realpath accepts.
+    const absolute = std.Io.Dir.path.isAbsolute(path);
+    const opened = if (absolute)
+        std.Io.Dir.openFileAbsolute(getIo(), path, .{})
+    else
+        std.Io.Dir.cwd().openFile(getIo(), path, .{});
+    var file = opened catch |err| switch (err) {
         error.IsDir => {
-            var dir = std.Io.Dir.openDirAbsolute(getIo(), path, .{}) catch return error.FileNotFound;
+            const opened_dir = if (absolute)
+                std.Io.Dir.openDirAbsolute(getIo(), path, .{})
+            else
+                std.Io.Dir.cwd().openDir(getIo(), path, .{});
+            var dir = opened_dir catch return error.FileNotFound;
             defer dir.close(getIo());
             return windows_console.finalPathAlloc(alloc, dir.handle);
         },

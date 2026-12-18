@@ -389,6 +389,7 @@ fn clipboardCommand(os_tag: std.Target.Os.Tag) ?[]const []const u8 {
     return switch (os_tag) {
         .macos => &.{"pbcopy"},
         .linux => &.{ "xclip", "-selection", "clipboard" },
+        .windows => &.{"clip"},
         else => null,
     };
 }
@@ -531,15 +532,29 @@ test "native clipboard selects the platform command" {
         &.{ "xclip", "-selection", "clipboard" },
         clipboardCommand(.linux).?,
     );
-    try std.testing.expect(clipboardCommand(.windows) == null);
+    try std.testing.expectEqualStrings("clip", clipboardCommand(.windows).?[0]);
     try std.testing.expect(clipboardCommand(.wasi) == null);
+}
+
+test "windows clipboard round trip uses clip" {
+    if (comptime builtin.target.os.tag != .windows) return;
+    const marker = "fx-windows-clipboard-probe";
+    try std.testing.expect(try copyToClipboard(null, marker));
+    const result = try std.process.run(std.testing.allocator, io_mod.getIo(), .{
+        .argv = &.{ "powershell", "-NoProfile", "-STA", "-Command", "Get-Clipboard -Raw" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expect(std.mem.find(u8, result.stdout, marker) != null);
 }
 
 test "native clipboard accepts only a successful exit" {
     try std.testing.expect(copySucceeded(.{ .exited = 0 }));
     try std.testing.expect(!copySucceeded(.{ .exited = 1 }));
     try std.testing.expect(!copySucceeded(.{ .signal = .TERM }));
-    try std.testing.expect(!copySucceeded(.{ .stopped = .STOP }));
+    try std.testing.expect(!copySucceeded(.{ .stopped = .TERM }));
     try std.testing.expect(!copySucceeded(.{ .unknown = 1 }));
 }
 

@@ -18,6 +18,7 @@ comptime {
         _ = &pgso_inflate.__pgso_inflate_once_ro;
         _ = &pgso_inflate.__pgso_patch_ptrs;
     }
+    if (builtin.target.os.tag == .windows) _ = @import("core/shared/windows_posix.zig");
 }
 
 pub const version = @import("version.zig").version;

@@ -1472,10 +1472,26 @@ const Waiter = struct {
 };
 
 /// Whether fx can open a browser here: not over SSH or with
-/// FX_NO_OPEN_BROWSER set, and off macOS only with a display.
+/// FX_NO_OPEN_BROWSER set. macOS and Windows have a desktop. Linux needs a display.
 pub fn canOpenBrowser() bool {
-    if (io_mod.getenv("FX_NO_OPEN_BROWSER") != null or io_mod.getenv("SSH_CONNECTION") != null) return false;
-    return @import("builtin").target.os.tag == .macos or io_mod.getenv("DISPLAY") != null or io_mod.getenv("WAYLAND_DISPLAY") != null;
+    return browserCanOpen(
+        @import("builtin").target.os.tag,
+        io_mod.getenv("FX_NO_OPEN_BROWSER") != null,
+        io_mod.getenv("SSH_CONNECTION") != null,
+        io_mod.getenv("DISPLAY") != null,
+        io_mod.getenv("WAYLAND_DISPLAY") != null,
+    );
+}
+
+fn browserCanOpen(
+    os_tag: std.Target.Os.Tag,
+    no_open_browser: bool,
+    ssh: bool,
+    display: bool,
+    wayland: bool,
+) bool {
+    if (no_open_browser or ssh) return false;
+    return os_tag == .macos or os_tag == .windows or display or wayland;
 }
 
 fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
@@ -1970,6 +1986,17 @@ test "fx's own agent cannot approve a project server on either surface, before a
             try testing.expectEqualStrings("", out.written());
         }
     }
+}
+
+test "browser open follows desktop, display, and block rules" {
+    try testing.expect(browserCanOpen(.macos, false, false, false, false));
+    try testing.expect(browserCanOpen(.windows, false, false, false, false));
+    try testing.expect(!browserCanOpen(.linux, false, false, false, false));
+    try testing.expect(browserCanOpen(.linux, false, false, true, false));
+    try testing.expect(browserCanOpen(.linux, false, false, false, true));
+    try testing.expect(!browserCanOpen(.windows, true, false, false, false));
+    try testing.expect(!browserCanOpen(.macos, false, true, true, true));
+    try testing.expect(!browserCanOpen(.linux, false, true, true, true));
 }
 
 test "list lines up its columns and keeps hostile names inert" {
