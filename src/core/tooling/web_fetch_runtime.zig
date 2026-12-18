@@ -6,8 +6,8 @@ const web_fetch_artifacts = @import("../session/web_fetch_artifacts.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ttl_ms: i64 = 15 * 60 * 1000;
-pub const default_max_entries: usize = 1024;
-pub const default_max_metadata_bytes: usize = 4 * 1024 * 1024;
+const default_max_entries: usize = 1024;
+const default_max_metadata_bytes: usize = 4 * 1024 * 1024;
 
 pub const Clock = struct {
     ctx: *anyopaque = @ptrCast(&default_clock_context),
@@ -25,14 +25,14 @@ fn defaultNow(_: *anyopaque) i64 {
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
 }
 
-pub const ArtifactRef = struct {
+const ArtifactRef = struct {
     store_id: []const u8,
     handle: []const u8,
     display_path: []const u8,
     byte_count: usize,
 };
 
-pub const CacheEntryData = struct {
+const CacheEntryData = struct {
     submitted_url: []const u8,
     final_url: []const u8,
     status: std.http.Status,
@@ -175,12 +175,6 @@ pub const Runtime = struct {
         self.evictOverBudgetLocked();
     }
 
-    pub fn convertedBytes(self: *Runtime) usize {
-        self.lock();
-        defer self.unlock();
-        return self.converted_bytes;
-    }
-
     pub fn entryCount(self: *Runtime) usize {
         self.lock();
         defer self.unlock();
@@ -289,7 +283,6 @@ const Entry = struct {
         const converted_content = try alloc.dupe(u8, data.converted_content);
         errdefer alloc.free(converted_content);
         const artifact_ref = if (data.artifact_ref) |ref| try cloneArtifactRef(alloc, ref) else null;
-        errdefer if (artifact_ref) |owned| freeArtifactRef(alloc, owned);
 
         return .{
             .submitted_url = submitted_url,
@@ -324,7 +317,6 @@ const Entry = struct {
         const converted_content = try alloc.dupe(u8, self.converted_content);
         errdefer alloc.free(converted_content);
         const artifact_ref = if (self.artifact_ref) |ref| try cloneOwnedArtifactRef(alloc, ref) else null;
-        errdefer if (artifact_ref) |owned| freeArtifactRef(alloc, owned);
 
         return .{
             .submitted_url = submitted_url,

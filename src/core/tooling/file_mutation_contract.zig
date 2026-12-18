@@ -28,14 +28,14 @@ pub const PathSpan = struct {
     end: usize,
 };
 
-pub const VerifiedTraversalAnchor = struct {
+const VerifiedTraversalAnchor = struct {
     scope: enum { workspace, external },
     path_end: usize,
     identity: FileIdentity,
     relative_components: []const PathSpan,
 };
 
-pub const TraversalDirectoryState = union(enum) {
+const TraversalDirectoryState = union(enum) {
     existing: FileIdentity,
     create: struct {
         permission_target_index: usize,
@@ -64,6 +64,22 @@ pub const ResolvedPermissionTarget = struct {
     expected_identity: ?FileIdentity,
 };
 
+/// Whether a target is one of fx's own control files, which only the person
+/// changes (`core/permissions/control_file_targets.zig`).
+pub const ControlFile = enum {
+    /// Not a control file.
+    none,
+    /// Every change to it needs the person.
+    person_only,
+    /// fx's `settings.json`: a change needs the person only when it changes a
+    /// trust or authority key.
+    settings,
+    /// fx cannot check where one of its control files leads, such as a
+    /// symlink inside a folder it may not search: until it can, every change
+    /// needs the person.
+    unchecked,
+};
+
 /// Owns the policy-neutral canonical target and filesystem identity proof for
 /// one decoded write_file or edit_file call.
 pub const ResolvedFileMutationTargets = struct {
@@ -72,6 +88,7 @@ pub const ResolvedFileMutationTargets = struct {
     traversal_directories: []const TraversalDirectory,
     items: []const ResolvedPermissionTarget,
     owns_memory: bool = true,
+    control_file: ControlFile = .none,
 
     pub fn deinit(self: *ResolvedFileMutationTargets, alloc: std.mem.Allocator) void {
         if (!self.owns_memory) return;
@@ -462,6 +479,12 @@ pub const FileTargetResolutionFailure = enum {
     path_state_changed,
     unsupported_path_operation,
     filesystem_unavailable,
+    /// The hooks trust file: it changes only through `fx hook trust`, so no file tool writes it.
+    hooks_trust_file,
+    /// Inside the control dir (`--control-dir`): a command there acts for the person, so no file tool writes it.
+    control_dir,
+    /// fx cannot resolve the control dir, such as behind a folder it may not search, so any target could be inside it.
+    control_dir_unchecked,
 };
 
 pub const Kind = enum {
@@ -489,6 +512,25 @@ pub fn isToolName(tool_name: []const u8) bool {
         std.mem.eql(u8, tool_name, "edit_file");
 }
 
+/// A file tool's failure after the label its tool puts first, such as
+/// "write_file failed: ", which is for the model. Null for another tool or a
+/// failure with no such label.
+pub fn failureWithoutLabel(tool_name: []const u8, failure: []const u8) ?[]const u8 {
+    if (!isToolName(tool_name) or !std.mem.startsWith(u8, failure, tool_name)) return null;
+    const label = " failed: ";
+    const rest = failure[tool_name.len..];
+    if (!std.mem.startsWith(u8, rest, label)) return null;
+    return rest[label.len..];
+}
+
+test "a file tool's failure reads without its tool's label" {
+    try std.testing.expectEqualStrings("content exceeds the 4 MiB preparation limit", failureWithoutLabel("write_file", "write_file failed: content exceeds the 4 MiB preparation limit").?);
+    try std.testing.expectEqualStrings("old_string not found in file", failureWithoutLabel("edit_file", "edit_file failed: old_string not found in file").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), failureWithoutLabel("edit_file", "write_file failed: x"));
+    try std.testing.expectEqual(@as(?[]const u8, null), failureWithoutLabel("shell", "shell failed: x"));
+    try std.testing.expectEqual(@as(?[]const u8, null), failureWithoutLabel("write_file", "write_file: x"));
+}
+
 pub fn resultIsNoop(tool_name: []const u8, output: []const u8) bool {
     return isToolName(tool_name) and
         std.mem.startsWith(u8, output, "No changes to ");
@@ -509,7 +551,15 @@ pub const WriteInput = struct {
 pub const EditInput = struct {
     path: []u8,
     old_string: []u8,
+    edit_range: ?[]u8 = null,
     new_string: []u8,
+
+    pub fn deinit(self: EditInput, alloc: std.mem.Allocator) void {
+        alloc.free(self.path);
+        alloc.free(self.old_string);
+        if (self.edit_range) |range| alloc.free(range);
+        alloc.free(self.new_string);
+    }
 };
 
 pub const FileMutationInput = union(Kind) {
@@ -528,11 +578,7 @@ pub const FileMutationInput = union(Kind) {
                 alloc.free(write.path);
                 alloc.free(write.content);
             },
-            .edit => |edit| {
-                alloc.free(edit.path);
-                alloc.free(edit.old_string);
-                alloc.free(edit.new_string);
-            },
+            .edit => |edit| edit.deinit(alloc),
         }
         self.* = undefined;
     }
@@ -566,6 +612,18 @@ test "file mutation input owns write and edit fields" {
     try std.testing.expect(edit_input.edit.old_string.ptr != old_string.ptr);
     try std.testing.expect(edit_input.edit.new_string.ptr != new_string.ptr);
     edit_input.deinit(std.testing.allocator);
+
+    const edit_range_text = "v1:1:1:0000000000000000000000000000000000000000000000000000000000000000";
+    var range_input: FileMutationInput = .{ .edit = .{
+        .path = try std.testing.allocator.dupe(u8, edit_path),
+        .old_string = try std.testing.allocator.dupe(u8, old_string),
+        .edit_range = try std.testing.allocator.dupe(u8, edit_range_text),
+        .new_string = try std.testing.allocator.dupe(u8, new_string),
+    } };
+    try std.testing.expectEqualStrings(edit_path, range_input.path());
+    try std.testing.expectEqualStrings(edit_range_text, range_input.edit.edit_range.?);
+    try std.testing.expect(range_input.edit.edit_range.?.ptr != edit_range_text.ptr);
+    range_input.deinit(std.testing.allocator);
 }
 
 pub const Preimage = union(enum) {
@@ -607,13 +665,25 @@ pub const PrepareResult = union(enum) {
     semantic_failure: []const u8,
 };
 
+/// What a failed edit may show of its target. Lines of the file go into the
+/// failure only when reading the file needs no approval, so a failed edit
+/// cannot reveal a file that the read rules protect.
+pub const EditFailureDetail = enum { plain, file_lines };
+
 pub const FileExecutionAuthorization = struct {
     input: FileMutationInput,
     policy_targets: PolicyEvaluatedFileTargets,
     prepared: ?PreparedFileMutation = null,
     grant_offer: ?FileGrantOffer = null,
+    approved_once_grants: []const types.PermissionGrant = &.{},
+    approved_always_read_grants: []const types.PermissionGrant = &.{},
     approval_intent: ?FileApprovalIntent = null,
     read_disclosure_required: bool = false,
+    edit_failure_detail: EditFailureDetail = .plain,
+    /// The control file the change targets, when only a person's answer lets
+    /// it run, in every permission mode; `.none` otherwise. A settings change
+    /// is `.settings` only when it changes an authority key.
+    control_file: ControlFile = .none,
 };
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {

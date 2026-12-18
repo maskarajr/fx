@@ -28,6 +28,9 @@ pub const Kind = enum {
 pub const Notification = struct {
     kind: Kind,
     cue: Cue = .success,
+    /// Every message the turn a turn-end cue is for answered was a
+    /// monitor's event.
+    monitor_events_only: bool = false,
 };
 
 pub const Provider = struct {
@@ -40,5 +43,6 @@ pub const Provider = struct {
     flush: *const fn (*anyopaque) void,
     play_cue: *const fn (*anyopaque, Cue) void,
     play_max_cue: *const fn (*anyopaque, Cue) void,
-    dispatch_attention_required: *const fn (*anyopaque, u64, hooks.AttentionKind) void,
+    /// The session id names the agent whose turn needs attention.
+    dispatch_attention_required: *const fn (*anyopaque, ?[]const u8, u64, hooks.AttentionKind) void,
 };
