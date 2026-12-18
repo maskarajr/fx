@@ -12,7 +12,18 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-export const FX_BIN = resolve(import.meta.dirname, "../../zig-out/bin/fx");
+// Zig writes `fx.exe` on Windows. `existsSync` does not follow that suffix, so
+// the unsuffixed path makes `runFx` stop the suite before the first assertion.
+// Spawn can run the unsuffixed path, but only after this check passes.
+function resolveFxBinary(): string {
+  const binary = resolve(import.meta.dirname, "../../zig-out/bin/fx");
+  if (process.platform !== "win32") return binary;
+  if (existsSync(binary)) return binary;
+  const executable = `${binary}.exe`;
+  return existsSync(executable) ? executable : binary;
+}
+
+export const FX_BIN = resolveFxBinary();
 export const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
 /** The Codex and Grok client versions this build of fx sends, read from its source. */
