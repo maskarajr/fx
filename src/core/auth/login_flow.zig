@@ -6364,6 +6364,8 @@ test "login browser opener respects environment tty and platform gates" {
     try std.testing.expect(!browserOpenEnabled(false, false, host.nativeForOs(.macos)));
     try std.testing.expect(!browserOpenEnabled(false, true, host.nativeForOs(.linux)));
     try std.testing.expect(browserOpenEnabled(false, true, host.nativeForOs(.macos)));
+    try std.testing.expect(browserOpenEnabled(false, true, host.nativeForOs(.windows)));
+    try std.testing.expect(!browserOpenEnabled(true, true, host.nativeForOs(.windows)));
 }
 
 /// Scripted stdin for `waitForEnterFrom`: each call counts, and a test sets what it answers.

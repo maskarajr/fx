@@ -442,7 +442,90 @@ fn saveRecord(error_name: []const u8, msg: []const u8) void {
     saveRecordWithPcOffset(error_name, msg, null);
 }
 
+fn saveRecordWindows(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
+    if (comptime builtin.target.os.tag != .windows) return;
+    if (path_len == 0) return;
+    const kernel = struct {
+        const windows = std.os.windows;
+        const invalid_handle: windows.HANDLE = @ptrFromInt(std.math.maxInt(usize));
+        const generic_write: windows.DWORD = 0x40000000;
+        const create_new: windows.DWORD = 1;
+        const file_attribute_normal: windows.DWORD = 0x80;
+        const move_replace: windows.DWORD = 0x1;
+        extern "kernel32" fn CreateDirectoryW(path: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) i32;
+        extern "kernel32" fn CreateFileW(
+            name: [*:0]const u16,
+            access: windows.DWORD,
+            share: windows.DWORD,
+            security: ?*anyopaque,
+            disposition: windows.DWORD,
+            flags: windows.DWORD,
+            template: ?windows.HANDLE,
+        ) callconv(.winapi) windows.HANDLE;
+        extern "kernel32" fn WriteFile(
+            file: windows.HANDLE,
+            buffer: [*]const u8,
+            len: windows.DWORD,
+            written: *windows.DWORD,
+            overlapped: ?*anyopaque,
+        ) callconv(.winapi) i32;
+        extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: windows.DWORD) callconv(.winapi) i32;
+        extern "kernel32" fn DeleteFileW(path: [*:0]const u16) callconv(.winapi) i32;
+    };
+    var fx_wide: [path_max_bytes]u16 = undefined;
+    var dir_wide: [path_max_bytes]u16 = undefined;
+    var tmp_wide: [path_max_bytes]u16 = undefined;
+    var final_wide: [path_max_bytes]u16 = undefined;
+    const fx = widePath(&fx_wide, &fx_dir_buf) orelse return noteRefused(std.mem.sliceTo(&fx_dir_buf, 0));
+    const dir = widePath(&dir_wide, &dir_buf) orelse return noteRefused(std.mem.sliceTo(&dir_buf, 0));
+    const tmp = widePath(&tmp_wide, &tmp_path_buf) orelse return noteNotSaved();
+    const final = widePath(&final_wide, &path_buf) orelse return noteNotSaved();
+    _ = kernel.CreateDirectoryW(fx.ptr, null);
+    _ = kernel.CreateDirectoryW(dir.ptr, null);
+    const record = formatRecordWithPcOffset(
+        &record_buf,
+        build_options.app_version,
+        build_options.git_commit,
+        io_mod.milliTimestamp(),
+        error_name,
+        msg,
+        pc_offset,
+    );
+    if (record.len == 0) return noteNotSaved();
+    _ = kernel.DeleteFileW(tmp.ptr);
+    const file = kernel.CreateFileW(tmp.ptr, kernel.generic_write, 0, null, kernel.create_new, kernel.file_attribute_normal, null);
+    if (file == kernel.invalid_handle) return noteNotSaved();
+    var written: std.os.windows.DWORD = 0;
+    const ok = kernel.WriteFile(file, record.ptr, @intCast(record.len), &written, null) != 0 and written == record.len;
+    std.os.windows.CloseHandle(file);
+    if (!ok or kernel.MoveFileExW(tmp.ptr, final.ptr, kernel.move_replace) == 0) {
+        _ = kernel.DeleteFileW(tmp.ptr);
+        return noteNotSaved();
+    }
+    writeNotice("fx: crash report saved to ", std.mem.sliceTo(&path_buf, 0), "\n");
+}
+
+fn widePath(out: []u16, path: [*:0]const u8) ?[:0]u16 {
+    const bytes = std.mem.span(path);
+    if (bytes.len + 1 > out.len) return null;
+    var converted: [path_max_bytes]u8 = undefined;
+    if (bytes.len > converted.len) return null;
+    for (bytes, 0..) |byte, i| converted[i] = if (byte == '/') '\\' else byte;
+    const n = std.unicode.wtf8ToWtf16Le(out[0 .. out.len - 1], converted[0..bytes.len]) catch return null;
+    out[n] = 0;
+    return out[0..n :0];
+}
+
 fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
+    if (comptime builtin.target.os.tag == .windows) {
+        saveRecordWindows(error_name, msg, pc_offset);
+    } else {
+        saveRecordPosix(error_name, msg, pc_offset);
+    }
+}
+
+fn saveRecordPosix(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
+    if (comptime builtin.target.os.tag == .windows) return;
     if (path_len == 0) return;
     // Creates the fx folder, then the diagnostics folder, both private to the user,
     // when they are missing. The results are not checked: "already exists" is
@@ -493,7 +576,10 @@ fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?u
 }
 
 /// The flags that open a folder without following a link at its end.
-const folder_open_flags: std.c.O = .{ .DIRECTORY = true, .NOFOLLOW = true };
+const folder_open_flags = if (builtin.target.os.tag == .windows)
+    @as(u32, 0)
+else
+    std.c.O{ .DIRECTORY = true, .NOFOLLOW = true };
 
 fn noteRefused(path: []const u8) void {
     writeNotice("fx: crash report not saved: ", path, " could not be opened as a folder.\n");
@@ -530,13 +616,38 @@ fn writeNotice(prefix: []const u8, path: []const u8, suffix: []const u8) void {
 
 /// Writes all of `bytes` to `fd`. Returns false when a write fails.
 fn writeAll(fd: c_int, bytes: []const u8) bool {
-    var written: usize = 0;
-    while (written < bytes.len) {
-        const n = std.c.write(fd, bytes[written..].ptr, bytes.len - written);
-        if (n <= 0) return false;
-        written += @intCast(n);
+    if (comptime builtin.target.os.tag == .windows) {
+        if (fd != 2) return false;
+        return writeWindowsStderr(bytes);
+    } else {
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const n = std.c.write(fd, bytes[written..].ptr, bytes.len - written);
+            if (n <= 0) return false;
+            written += @intCast(n);
+        }
+        return true;
     }
-    return true;
+}
+
+fn writeWindowsStderr(bytes: []const u8) bool {
+    if (comptime builtin.target.os.tag != .windows) return false;
+    const kernel = struct {
+        const windows = std.os.windows;
+        extern "kernel32" fn GetStdHandle(kind: windows.DWORD) callconv(.winapi) ?windows.HANDLE;
+        extern "kernel32" fn WriteFile(
+            file: windows.HANDLE,
+            buffer: [*]const u8,
+            len: windows.DWORD,
+            written: *windows.DWORD,
+            overlapped: ?*anyopaque,
+        ) callconv(.winapi) i32;
+    };
+    const stderr_handle: std.os.windows.DWORD = @bitCast(@as(i32, -12));
+    const stderr_file = kernel.GetStdHandle(stderr_handle) orelse return false;
+    var written: std.os.windows.DWORD = 0;
+    if (bytes.len > std.math.maxInt(std.os.windows.DWORD)) return false;
+    return kernel.WriteFile(stderr_file, bytes.ptr, @intCast(bytes.len), &written, null) != 0 and written == bytes.len;
 }
 
 /// Writes the record's two lines into `buf` and returns them. The first line is

@@ -912,9 +912,21 @@ fn appendInstallCheck(checks: *std.ArrayList(Check), alloc: Allocator, version: 
     var it = std.mem.splitScalar(u8, path_env, std.Io.Dir.path.delimiter);
     while (it.next()) |entry| {
         if (entry.len == 0) continue;
-        const candidate = try std.Io.Dir.path.join(alloc, &.{ entry, "fx" });
+        const names: []const []const u8 = if (comptime @import("builtin").target.os.tag == .windows)
+            &.{ "fx.exe", "fx" }
+        else
+            &.{"fx"};
+        var found: ?[]u8 = null;
+        for (names) |name| {
+            const candidate = try std.Io.Dir.path.join(alloc, &.{ entry, name });
+            if (pathExists(candidate)) {
+                found = candidate;
+                break;
+            }
+            alloc.free(candidate);
+        }
+        const candidate = found orelse continue;
         defer alloc.free(candidate);
-        if (!pathExists(candidate)) continue;
         const real = io_mod.realpathAlloc(alloc, candidate) catch continue;
         try noteOtherFx(checks, alloc, &seen, self_real, candidate, real);
     }
