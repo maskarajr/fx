@@ -45,6 +45,7 @@ pub fn envTarget(env: Env) ?Target {
 /// `workspace_root`, so a repository cannot make fx run its own `rex`.
 /// Returns its real path, owned by the caller. Null when a check fails.
 pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) ?[]const u8 {
+    if (comptime !supportedOs()) return null;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const real = checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, std.c.getuid()) catch |err| {
@@ -88,7 +89,7 @@ fn validBlock(block: ?[]const u8) bool {
 fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []const u8, uid: std.c.uid_t) !?[]const u8 {
     const rex = try std.Io.Dir.path.join(a, &.{ bin_dir, rex_name });
     const stat = (try statNoFollow(a, rex)) orelse return refusePath("rex missing");
-    if ((stat.mode & std.c.S.IFMT) != std.c.S.IFREG) return refusePath("rex is not a regular file");
+    if (!rexIsRegular(stat.mode)) return refusePath("rex is not a regular file");
     if ((stat.mode & any_exec_bits) == 0) return refusePath("rex is not executable");
     if ((stat.mode & group_or_other_write_bits) != 0) return refusePath("rex is writable by group or others");
     if (stat.uid != uid and stat.uid != root_uid) return refusePath("rex has another owner");
@@ -105,13 +106,30 @@ fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []c
     return real_rex;
 }
 
+fn rexIsRegularWindows(mode: u32) bool {
+    _ = mode;
+    return true;
+}
+
+fn rexIsRegularPosix(mode: u32) bool {
+    return (mode & std.c.S.IFMT) == std.c.S.IFREG;
+}
+
+const rexIsRegular = if (builtin.target.os.tag == .windows) rexIsRegularWindows else rexIsRegularPosix;
+
 const PathStat = struct {
     mode: u32,
     uid: u32,
 };
 
 /// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
-fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
+fn statNoFollowWindows(a: std.mem.Allocator, path: []const u8) !?PathStat {
+    _ = a;
+    _ = path;
+    return null;
+}
+
+fn statNoFollowPosix(a: std.mem.Allocator, path: []const u8) !?PathStat {
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
@@ -124,6 +142,8 @@ fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
         return .{ .mode = buf.mode, .uid = buf.uid };
     }
 }
+
+const statNoFollow = if (builtin.target.os.tag == .windows) statNoFollowWindows else statNoFollowPosix;
 
 const testing = std.testing;
 
@@ -172,13 +192,13 @@ test "rex must be a private executable file outside the workspace" {
     try testing.expect(rexPath(testing.allocator, bin, work) == null);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "bin/rex", .data = "#!/bin/sh\n" });
-    try tmp.dir.setFilePermissions(io, "bin/rex", std.Io.File.Permissions.fromMode(0o644), .{});
+    try tmp.dir.setFilePermissions(io, "bin/rex", io_mod.permissionsFromMode(0o644), .{});
     try testing.expect(rexPath(testing.allocator, bin, work) == null);
 
-    try tmp.dir.setFilePermissions(io, "bin/rex", std.Io.File.Permissions.fromMode(0o775), .{});
+    try tmp.dir.setFilePermissions(io, "bin/rex", io_mod.permissionsFromMode(0o775), .{});
     try testing.expect(rexPath(testing.allocator, bin, work) == null);
 
-    try tmp.dir.setFilePermissions(io, "bin/rex", std.Io.File.Permissions.fromMode(0o755), .{});
+    try tmp.dir.setFilePermissions(io, "bin/rex", io_mod.permissionsFromMode(0o755), .{});
     const real = rexPath(testing.allocator, bin, work).?;
     defer testing.allocator.free(real);
     try testing.expect(std.mem.endsWith(u8, real, "/bin/rex"));

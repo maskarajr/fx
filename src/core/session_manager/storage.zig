@@ -292,9 +292,9 @@ pub const Storage = struct {
                 .directory => .directory,
                 else => .other,
             },
-            .mode = st.permissions.toMode() & 0o777,
+            .mode = statModeBits(st) & 0o777,
             .mtime_ms = timestampMs(st.mtime),
-            .inode = st.inode,
+            .inode = @bitCast(st.inode),
         };
     }
 
@@ -488,9 +488,9 @@ pub const Storage = struct {
                 .directory => .directory,
                 else => .other,
             },
-            .mode = st.permissions.toMode() & 0o777,
+            .mode = statModeBits(st) & 0o777,
             .mtime_ms = timestampMs(st.mtime),
-            .inode = st.inode,
+            .inode = @bitCast(st.inode),
         };
     }
 

@@ -14,6 +14,7 @@
 //! live file is not a regular file with one name (`wire.openLiveFile`,
 //! `HostileUntouched`, `NeverStuck`).
 
+const io_mod = @import("../shared/io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -140,7 +141,7 @@ const Base = struct {
         var suffix: [4]u8 = undefined;
         io.random(&suffix);
         self.path = try fmt_rt.bufPrint(&self.path_buffer, "/tmp/fxsw-{x}", .{suffix});
-        try std.Io.Dir.cwd().createDir(io, self.path, .fromMode(0o700));
+        try std.Io.Dir.cwd().createDir(io, self.path, io_mod.permissionsFromMode(0o700));
         self.dir = try std.Io.Dir.cwd().openDir(io, self.path, .{ .iterate = true });
     }
 
@@ -154,10 +155,10 @@ const Base = struct {
 /// file, then a bound socket unless `with_socket` is false. Returns the
 /// listener, which the caller deinits; the socket file stays.
 fn makeFolder(io: std.Io, base: *const Base, name: []const u8, with_socket: bool) !?std.Io.net.Server {
-    try base.dir.createDir(io, name, .fromMode(0o700));
+    try base.dir.createDir(io, name, io_mod.permissionsFromMode(0o700));
     var folder = try base.dir.openDir(io, name, .{});
     defer folder.close(io);
-    const live = try folder.createFile(io, wire.live_file, .{ .permissions = .fromMode(0o600) });
+    const live = try folder.createFile(io, wire.live_file, .{ .permissions = io_mod.permissionsFromMode(0o600) });
     live.close(io);
     if (!with_socket) return null;
     var socket_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -218,7 +219,7 @@ test "the socket sweep leaves a link, a shared folder, a file, and other names a
     const shared = "fx-mcp-00000000000000ee";
     var shared_listener = (try makeFolder(io, &base, shared, true)).?;
     shared_listener.deinit(io);
-    try base.dir.setFilePermissions(io, shared, .fromMode(0o755), .{});
+    try base.dir.setFilePermissions(io, shared, io_mod.permissionsFromMode(0o755), .{});
     // A file with a bridge folder's name, and a stale folder with a wrong name.
     const file = try base.dir.createFile(io, "fx-mcp-00000000000000ff", .{});
     file.close(io);

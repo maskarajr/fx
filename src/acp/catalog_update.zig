@@ -12,6 +12,7 @@
 //! changes, and only when it changes what the client last got
 //! (`tests/tla/acp_eof/CatalogUpdate.tla`).
 
+const poll_fd = @import("../core/shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const host_target = @import("../core/hosts/target.zig");
@@ -43,10 +44,10 @@ pub const FollowUp = struct {
 /// (`CapabilityResolver.load_ended_fd`), so the reader wakes for it while it
 /// waits for input. Closed only when the resolver has joined every load.
 pub const Wake = struct {
-    fds: [2]std.posix.fd_t = .{ -1, -1 },
+    fds: [2]std.posix.fd_t = .{ io_mod.invalidFd(), io_mod.invalidFd() },
 
     pub fn isOpen(self: *const Wake) bool {
-        return self.fds[0] >= 0;
+        return !io_mod.fdMissing(self.fds[0]);
     }
 
     pub fn close(self: *Wake) void {
@@ -54,7 +55,7 @@ pub const Wake = struct {
         if (!self.isOpen()) return;
         _ = std.c.close(self.fds[0]);
         _ = std.c.close(self.fds[1]);
-        self.fds = .{ -1, -1 };
+        self.fds = .{ io_mod.invalidFd(), io_mod.invalidFd() };
     }
 
     /// Reads every byte the loads wrote. The pipe does not block, so this
@@ -75,16 +76,16 @@ pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void 
     if (comptime host_target.is_wasm or builtin.single_threaded) return;
     const input = reader.fd orelse return;
     // macOS does not poll some devices; such an input is read as a callback's.
-    var probe = [_]std.posix.pollfd{.{ .fd = input, .events = std.posix.POLL.IN, .revents = 0 }};
-    _ = std.posix.poll(&probe, 0) catch |err| {
+    var probe = [_]poll_fd.PollFd{.{ .fd = input, .events = poll_fd.POLL.IN, .revents = 0 }};
+    _ = poll_fd.poll(&probe, 0) catch |err| {
         debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={s}", .{@errorName(err)});
         return;
     };
-    if (probe[0].revents & std.posix.POLL.NVAL != 0) {
+    if (probe[0].revents & poll_fd.POLL.NVAL != 0) {
         debug_trace.logf("acp", "event=catalog_update_wake_unavailable reason=input_not_pollable", .{});
         return;
     }
-    const fds = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
+    const fds = io_mod.pipePair() catch |err| {
         debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={s}", .{@errorName(err)});
         return;
     };
@@ -399,14 +400,14 @@ pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Rea
     }
     const fd = reader.fd orelse return false;
     if (reader.ended or std.mem.findScalar(u8, reader.unread(), '\n') != null) return false;
-    var fds = [_]std.posix.pollfd{
-        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
-        .{ .fd = state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 },
+    var fds = [_]poll_fd.PollFd{
+        .{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 },
+        .{ .fd = state.catalog_wake.fds[0], .events = poll_fd.POLL.IN, .revents = 0 },
     };
     if (comptime builtin.is_test) {
         if (test_poll_entered) |entered| entered.set(io_mod.getIo());
     }
-    _ = std.posix.poll(&fds, -1) catch |err| {
+    _ = poll_fd.poll(&fds, -1) catch |err| {
         // The read that follows blocks as before; the update goes out at the
         // next line instead.
         debug_trace.logf("acp", "event=catalog_update poll_failed err={s}", .{@errorName(err)});

@@ -1144,7 +1144,7 @@ test "a regular remembered selection reads back through the regular-file helper"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "workspace");
-    _ = try tmp.dir.createDirPathStatus(io, "home/.fx/sessions", .fromMode(0o700));
+    _ = try tmp.dir.createDirPathStatus(io, "home/.fx/sessions", io_mod.permissionsFromMode(0o700));
     const alloc = std.testing.allocator;
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home);
@@ -1156,7 +1156,7 @@ test "a regular remembered selection reads back through the regular-file helper"
     var directory = (try store.openRememberedDirectory(true)).?;
     defer directory.close();
     const name = store.rememberedSessionFilename();
-    try directory.dir.writeFile(io, .{ .sub_path = &name, .data = "session-1\n", .flags = .{ .permissions = .fromMode(0o600) } });
+    try directory.dir.writeFile(io, .{ .sub_path = &name, .data = "session-1\n", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     const id = (try store.readRememberedSessionId(alloc)).?;
     defer alloc.free(id);
     try std.testing.expectEqualStrings("session-1", id);

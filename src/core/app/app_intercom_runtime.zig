@@ -227,7 +227,7 @@ fn openFolder(alloc: Allocator) !std.Io.Dir {
     const root_path = try profile_paths.rootDir(alloc, home);
     defer alloc.free(root_path);
     const io = io_mod.getIo();
-    var root = try std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{ .permissions = .fromMode(0o700) });
+    var root = try std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{ .permissions = io_mod.permissionsFromMode(0o700) });
     defer root.close(io);
     return intercom.openFolder(io, root);
 }

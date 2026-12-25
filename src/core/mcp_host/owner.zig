@@ -14,6 +14,7 @@
 //! listening socket, delete the socket file, then release the lock. SIGTERM
 //! and the `stop` flag end it the same way, and the engine's deinit stops
 //! every server it still runs.
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
@@ -148,6 +149,23 @@ fn installSignals() void {
         std.posix.sigaction(std.posix.SIG.TERM, &action, null);
         std.posix.sigaction(std.posix.SIG.INT, &action, null);
     }
+}
+
+fn windowsOwnerReady(socket: std.posix.fd_t) bool {
+    if (comptime builtin.target.os.tag != .windows) return false;
+    const PollFd = extern struct {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    };
+    const kernel = struct {
+        extern "ws2_32" fn WSAPoll(fds: [*]PollFd, count: u32, timeout_ms: i32) callconv(.winapi) i32;
+    };
+    // POLLIN from Winsock.
+    const fd = PollFd{ .fd = @intFromPtr(socket), .events = 0x0100, .revents = 0 };
+    const timeout: i32 = @intCast(@min(poll_ms, std.math.maxInt(i32)));
+    var fds = [_]PollFd{fd};
+    return kernel.WSAPoll(&fds, 1, timeout) > 0;
 }
 
 /// The process entry. It detaches from the session that started it, never
@@ -420,7 +438,7 @@ const Owner = struct {
 
         // A client checks the wire version before it says anything else, so
         // the owner names itself first.
-        if (wire.encode(o.gpa, wire.OwnerMessage{ .welcome = .{ .owner = @intCast(std.c.getpid()) } })) |frame| {
+        if (wire.encode(o.gpa, wire.OwnerMessage{ .welcome = .{ .owner = @intCast(io_mod.currentProcessId()) } })) |frame| {
             o.enqueue(conn, frame, "welcome");
         } else |_| {}
 
@@ -963,7 +981,7 @@ fn serveInternal(
     const dir_mode = if (comptime builtin.target.os.tag == .windows)
         std.Io.File.Permissions.default_dir
     else
-        std.Io.File.Permissions.fromMode(0o700);
+        io_mod.permissionsFromMode(0o700);
     std.Io.Dir.cwd().createDir(io, run_dir, dir_mode) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
@@ -990,7 +1008,7 @@ fn serveInternal(
     // failure is logged rather than ignored or fatal. Windows has no Unix
     // mode bits; the directory ACL is the privacy.
     if (comptime builtin.target.os.tag != .windows) {
-        std.Io.Dir.cwd().setFilePermissions(io, socket_path, .fromMode(0o600), .{ .follow_symlinks = false }) catch |err| {
+        std.Io.Dir.cwd().setFilePermissions(io, socket_path, io_mod.permissionsFromMode(0o600), .{ .follow_symlinks = false }) catch |err| {
             debug_trace.logf("mcp-owner", "owner socket not private reason=set mode err={s}", .{@errorName(err)});
         };
     }
@@ -1001,7 +1019,7 @@ fn serveInternal(
         if (comptime builtin.target.os.tag == .windows) {
             signalReadyOnWindowsStdout();
         } else {
-            signalReadyOnFd(io, std.posix.STDOUT_FILENO);
+            signalReadyOnFd(io, io_mod.stdoutFd());
         }
     }
 
@@ -1017,9 +1035,13 @@ fn serveInternal(
     };
 
     while (!owner.stopping()) {
-        var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&fds, poll_ms) catch 0;
-        if (ready == 0) continue;
+        if (comptime builtin.target.os.tag == .windows) {
+            if (!windowsOwnerReady(listener.socket.handle)) continue;
+        } else {
+            var fds = [_]poll_fd.PollFd{.{ .fd = listener.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+            const ready = poll_fd.poll(&fds, poll_ms) catch 0;
+            if (ready == 0) continue;
+        }
         const stream = listener.accept(io) catch |err| {
             if (owner.stopping()) break;
             debug_trace.logf("mcp-owner", "owner accept failed err={s}", .{@errorName(err)});
@@ -1784,8 +1806,8 @@ const TestClient = struct {
         while (true) {
             const left = deadline - std.Io.Clock.awake.now(testing.io).toMilliseconds();
             if (left <= 0) return error.Timeout;
-            var fds = [_]std.posix.pollfd{.{ .fd = c.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = try std.posix.poll(&fds, @intCast(@min(left, 50)));
+            var fds = [_]poll_fd.PollFd{.{ .fd = c.stream.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+            const ready = try poll_fd.poll(&fds, @intCast(@min(left, 50)));
             if (ready == 0) continue;
             break;
         }
@@ -1883,7 +1905,7 @@ fn shortHome(alloc: Allocator) ![]u8 {
     const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-owner-test-{d}-{d}", .{ std.c.getpid(), n });
     // A folder left by an earlier run of this test; there need not be one.
     std.Io.Dir.cwd().deleteTree(testing.io, path) catch {};
-    try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, path, io_mod.permissionsFromMode(0o700));
     return path;
 }
 
@@ -3119,13 +3141,13 @@ test "a spawned owner writes the ready byte when stdout is a FIFO, then points s
 
     // The owner writes 1 ready byte while still serving, then redirects stdout
     // to /dev/null so the pipe sees EOF immediately after that byte.
-    var fds = [_]std.posix.pollfd{.{ .fd = out.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = try std.posix.poll(&fds, 1_500);
+    var fds = [_]poll_fd.PollFd{.{ .fd = out.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+    const ready = try poll_fd.poll(&fds, 1_500);
     try testing.expect(ready > 0);
     var byte: [1]u8 = undefined;
     try testing.expectEqual(@as(isize, 1), std.c.read(out.handle, &byte, 1));
-    var eof_fds = [_]std.posix.pollfd{.{ .fd = out.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    try testing.expect((try std.posix.poll(&eof_fds, 500)) > 0);
+    var eof_fds = [_]poll_fd.PollFd{.{ .fd = out.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try testing.expect((try poll_fd.poll(&eof_fds, 500)) > 0);
     try testing.expectEqual(@as(isize, 0), std.c.read(out.handle, &byte, 1));
 }
 
@@ -3218,8 +3240,8 @@ test "a server process spawned by the owner starts with the default SIGPIPE disp
     const out = child.stdout orelse return error.MissingStdoutPipe;
     defer out.close(testing.io);
 
-    var fds = [_]std.posix.pollfd{.{ .fd = out.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    try testing.expect((try std.posix.poll(&fds, 2_000)) > 0);
+    var fds = [_]poll_fd.PollFd{.{ .fd = out.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try testing.expect((try poll_fd.poll(&fds, 2_000)) > 0);
     var byte: [1]u8 = undefined;
     try testing.expectEqual(@as(isize, 1), std.c.read(out.handle, &byte, 1));
 

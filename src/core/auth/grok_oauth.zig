@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const base64_decode = @import("../shared/base64_decode.zig");
@@ -365,7 +366,7 @@ pub fn runLogin(
     url_opener: host.UrlOpener,
 ) !void {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login grok with stdin hung up and stdout captured prints no address and makes no request").
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinFd(), io_mod.stdoutFd());
     var runtime: login_flow.SignInRuntime = .{};
     defer {
         // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
@@ -383,7 +384,7 @@ pub fn runLogin(
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
     try writeStdout("Paste the code shown by xAI and press enter if the browser doesn't return.\n");
-    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(io_mod.stdinFd())) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -397,7 +398,7 @@ pub fn runLogin(
         }
         switch (runtime.pollTransition(alloc)) {
             .none => {
-                try login_flow.failIfTerminalHungUp(if (stdin_code.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try login_flow.failIfTerminalHungUp(if (stdin_code.closed) io_mod.stdinFd() else null, io_mod.stdoutFd());
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
             .succeeded => |completion| {
@@ -417,7 +418,7 @@ const StdinManualCodeReader = struct {
     closed: bool = false,
 
     fn poll(self: *StdinManualCodeReader) !?[]const u8 {
-        return self.pollFd(std.posix.STDIN_FILENO);
+        return self.pollFd(io_mod.stdinFd());
     }
 
     fn pollFd(self: *StdinManualCodeReader, fd: std.posix.fd_t) !?[]const u8 {
@@ -442,23 +443,23 @@ const StdinManualCodeReader = struct {
             }
             return null;
         }
-        var fds = [_]std.posix.pollfd{.{
+        var fds = [_]poll_fd.PollFd{.{
             .fd = fd,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
-        const ready = std.posix.poll(&fds, 0) catch |err| {
+        const ready = poll_fd.poll(&fds, 0) catch |err| {
             if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
         };
         if (ready == 0) return null;
-        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
+        if ((fds[0].revents & (poll_fd.POLL.ERR | poll_fd.POLL.NVAL)) != 0 and
             terminal_hangup.terminalInputGone(fd))
         {
             return error.TerminalHungUp;
         }
         // POLLNVAL is what macOS reports for /dev/null, an open device, so read it to see end of file.
-        if ((fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.NVAL)) == 0) return null;
+        if ((fds[0].revents & (poll_fd.POLL.IN | poll_fd.POLL.HUP | poll_fd.POLL.NVAL)) == 0) return null;
 
         var chunk: [512]u8 = undefined;
         defer std.crypto.secureZero(u8, &chunk);
@@ -1013,7 +1014,7 @@ fn queryValueAlloc(alloc: Allocator, query: []const u8, key: []const u8) ![]u8 {
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(io_mod.stdoutFd(), err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -1856,7 +1857,7 @@ const FakeXai = struct {
             .same_account_read_only => |auth_path| {
                 var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), auth_path, .{});
                 defer file.close(io_mod.getIo());
-                try file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o400));
+                try file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o400));
             },
         }
         return .{ .disposition = .accepted, .status = 200, .body = try alloc.dupe(u8, same_account) };

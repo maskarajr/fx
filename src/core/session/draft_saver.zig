@@ -523,7 +523,7 @@ const TestRoot = struct {
 
     /// A saved session's folder, private as its store makes it.
     fn sessionFolder(self: *const TestRoot, name: []const u8) ![]u8 {
-        try self.tmp.dir.createDir(testing.io, name, std.Io.File.Permissions.fromMode(0o700));
+        try self.tmp.dir.createDir(testing.io, name, io_mod.permissionsFromMode(0o700));
         return self.join(&.{name});
     }
 };
@@ -855,7 +855,7 @@ test "a draft folder others can enter, or one reached through a symlink, is neve
     try testing.expect(!saver.ready and saver.offered == null);
 
     var real_dir = try root.tmp.dir.openDir(testing.io, "real", .{ .iterate = true });
-    try real_dir.setPermissions(testing.io, std.Io.File.Permissions.fromMode(0o755));
+    try real_dir.setPermissions(testing.io, io_mod.permissionsFromMode(0o755));
     real_dir.close(testing.io);
     for ([_]Place.Kind{ .saved_session, .new_session }) |kind| {
         if (kind == .new_session) {
@@ -888,7 +888,7 @@ test "a new session's draft is kept on a profile that has no profile folder yet"
     try expectDraft("first words", place);
     for ([_][]const u8{ "home/.fx", "home/.fx/drafts", "home/.fx/drafts/workspace" }) |sub_path| {
         const stat = try root.tmp.dir.statFile(testing.io, sub_path, .{});
-        try testing.expectEqual(@as(u32, 0o700), stat.permissions.toMode() & 0o777);
+        try testing.expectEqual(@as(u32, 0o700), io_mod.permissionsMode(stat.permissions) & 0o777);
     }
 }
 

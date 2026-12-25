@@ -7,6 +7,7 @@
 //! prompt, and a crash leaves them to the kernel PTY hangup and the launcher's
 //! stdin watchdog. Nothing here outlives the process.
 
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -1629,8 +1630,8 @@ const LaunchSignal = struct {
 
     /// Blocks until the command's byte arrives, for at most `timeout_ms`.
     fn wait(signal: *LaunchSignal, timeout_ms: i32) !void {
-        var fds = [_]std.posix.pollfd{.{ .fd = signal.read_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&fds, timeout_ms)) == 0) return error.TestLaunchSignalTimedOut;
+        var fds = [_]poll_fd.PollFd{.{ .fd = signal.read_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if ((try poll_fd.poll(&fds, timeout_ms)) == 0) return error.TestLaunchSignalTimedOut;
         var byte: [1]u8 = undefined;
         if ((try std.posix.read(signal.read_fd, &byte)) != 1) return error.TestLaunchSignalFailed;
     }
@@ -2275,8 +2276,8 @@ const LifeSignal = struct {
 
     /// Blocks until the child's byte arrives, for at most `timeout_ms`.
     fn waitStarted(signal: *LifeSignal, timeout_ms: i32) !void {
-        var fds = [_]std.posix.pollfd{.{ .fd = signal.read_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&fds, timeout_ms)) == 0) return error.TestLifeSignalTimedOut;
+        var fds = [_]poll_fd.PollFd{.{ .fd = signal.read_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if ((try poll_fd.poll(&fds, timeout_ms)) == 0) return error.TestLifeSignalTimedOut;
         var byte: [1]u8 = undefined;
         if ((try std.posix.read(signal.read_fd, &byte)) != 1) return error.TestLifeSignalFailed;
     }
@@ -2294,8 +2295,8 @@ const LifeSignal = struct {
 /// of a named pipe has gone; `poll` and `kqueue` stay silent.
 fn readableOrAtEnd(fd: std.posix.fd_t, timeout_ms: i32) !bool {
     if (comptime builtin.target.os.tag != .macos) {
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        return (try std.posix.poll(&fds, timeout_ms)) != 0;
+        var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        return (try poll_fd.poll(&fds, timeout_ms)) != 0;
     }
     const system = struct {
         const FdSet = extern struct { bits: [32]u32 };
@@ -2734,8 +2735,8 @@ fn landLateInTerminal(root: std.posix.pid_t) void {
     while (moved < 2) {
         const left = deadline - io_mod.milliTimestamp();
         if (left <= 0) return;
-        var fds = [_]std.posix.pollfd{.{ .fd = late_moved_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((std.posix.poll(&fds, @intCast(left)) catch return) == 0) return;
+        var fds = [_]poll_fd.PollFd{.{ .fd = late_moved_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if ((poll_fd.poll(&fds, @intCast(left)) catch return) == 0) return;
         var bytes: [8]u8 = undefined;
         const n = std.posix.read(late_moved_fd, &bytes) catch |err| switch (err) {
             error.WouldBlock => continue,

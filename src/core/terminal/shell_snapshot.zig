@@ -16,6 +16,7 @@
 //!
 //! TLA+ model: `tests/tla/terminal/ShellSnapshot.tla`.
 
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
@@ -1020,9 +1021,9 @@ fn readPayload(
     const started_ms = io_mod.milliTimestamp();
     const deadline = started_ms + capture_timeout_ms;
     var chunk: [64 * 1024]u8 = undefined;
-    var fds = [_]std.posix.pollfd{
-        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
-        .{ .fd = stderr_fd, .events = std.posix.POLL.IN, .revents = 0 },
+    var fds = [_]poll_fd.PollFd{
+        .{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 },
+        .{ .fd = stderr_fd, .events = poll_fd.POLL.IN, .revents = 0 },
     };
     var stderr_bytes: usize = 0;
     while (true) {

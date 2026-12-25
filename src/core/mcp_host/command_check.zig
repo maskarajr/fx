@@ -121,7 +121,7 @@ test "a link is followed to the program it names, and a file that is not a regul
     defer testing.allocator.free(pipe);
     try testing_fifo.makeFifo(pipe.ptr);
     // Execute bits on a pipe: the spawn still cannot run it.
-    try tmp.dir.setFilePermissions(io, "pipe", std.Io.File.Permissions.fromMode(0o755), .{});
+    try tmp.dir.setFilePermissions(io, "pipe", io_mod.permissionsFromMode(0o755), .{});
 
     try testing.expect(found(io, "linked", dir, null));
     try testing.expect(!found(io, "dangling", dir, null));

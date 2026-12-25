@@ -1330,10 +1330,10 @@ test "while fx cannot resolve the control dir, no file tool writes, and once it 
     try protectControlRoot(root);
     defer control_root_len = 0;
 
-    try tmp.dir.setFilePermissions(io, "locked", .fromMode(0o000), .{});
+    try tmp.dir.setFilePermissions(io, "locked", io_mod.permissionsFromMode(0o000), .{});
     var locked = true;
     // A folder left locked fails only the temporary folder's cleanup, which reports it.
-    defer if (locked) tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{}) catch {};
+    defer if (locked) tmp.dir.setFilePermissions(io, "locked", io_mod.permissionsFromMode(0o700), .{}) catch {};
     // A process that searches every folder anyway, as root does, resolves the root; there is nothing to fail then.
     if (tmp.dir.openDir(io, "locked/link", .{})) |opened| {
         var dir = opened;
@@ -1358,7 +1358,7 @@ test "while fx cannot resolve the control dir, no file tool writes, and once it 
         }
     }
 
-    try tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{});
+    try tmp.dir.setFilePermissions(io, "locked", io_mod.permissionsFromMode(0o700), .{});
     locked = false;
     var beside = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("notes.txt"))) {
         .target_resolution_failure => return error.TestUnexpectedResult,

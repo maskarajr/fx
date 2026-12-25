@@ -4956,7 +4956,7 @@ const owner = @import("owner.zig");
 fn sharedHome(tag: []const u8) ![]u8 {
     const path = try testing.allocator.print("/tmp/fx-rt-shared-{s}-{d}", .{ tag, std.c.getpid() });
     removeTestDir(path);
-    try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, path, io_mod.permissionsFromMode(0o700));
     return path;
 }
 
@@ -7237,7 +7237,7 @@ test "a logout that can't read the saved logins keeps the tool names fx kept, as
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         var file = try folder.openFile(testing.io, entry.name, .{ .mode = .read_write });
         defer file.close(testing.io);
-        try file.setPermissions(testing.io, .fromMode(0o644));
+        try file.setPermissions(testing.io, io_mod.permissionsFromMode(0o644));
     }
 
     try testing.expectError(error.CredentialStoreUnreadable, r.logout("web", .hold, null));

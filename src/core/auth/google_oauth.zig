@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -540,7 +541,7 @@ pub fn runLoginWithOptions(
     options: SignInOptions,
 ) ![]u8 {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login google with stdin hung up and stdout captured prints no address and makes no request").
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinFd(), io_mod.stdoutFd());
     var runtime: login_flow.SignInRuntime = .{};
     defer {
         // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
@@ -558,7 +559,7 @@ pub fn runLoginWithOptions(
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
     try writeStdout("Paste the full callback URL and press enter if the browser cannot reach 127.0.0.1.\n");
-    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(io_mod.stdinFd())) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -587,7 +588,7 @@ pub fn runLoginWithOptions(
             // The callback listener and the pasted URL have no event to wait on
             // together, so the wait polls both; 50 ms is fast enough to feel instant.
             .none => {
-                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) io_mod.stdinFd() else null, io_mod.stdoutFd());
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
             .succeeded => |completion| return connectedEmail(alloc, completion),
@@ -623,30 +624,44 @@ fn connectedEmail(alloc: Allocator, completion: login_flow.SignInCompletion) ![]
     };
 }
 
+fn readOauthFdWindows(fd: std.posix.fd_t, buffer: []u8) !usize {
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return file.readStreaming(io_mod.getIo(), &.{buffer}) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => |e| e,
+    };
+}
+
+fn readOauthFdPosix(fd: std.posix.fd_t, buffer: []u8) !usize {
+    return std.posix.read(fd, buffer);
+}
+
+const readOauthFd = if (builtin.target.os.tag == .windows) readOauthFdWindows else readOauthFdPosix;
+
 const StdinManualUrlReader = struct {
     buffer: [login_flow.max_manual_code_bytes]u8 = undefined,
     len: usize = 0,
     closed: bool = false,
 
     fn poll(self: *StdinManualUrlReader) !?[]const u8 {
-        return self.pollFromFd(std.posix.STDIN_FILENO);
+        return self.pollFromFd(io_mod.stdinFd());
     }
 
     fn pollFromFd(self: *StdinManualUrlReader, fd: std.posix.fd_t) !?[]const u8 {
         if (self.closed) return null;
-        var fds = [_]std.posix.pollfd{.{
+        var fds = [_]poll_fd.PollFd{.{
             .fd = fd,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
-        const ready = try std.posix.poll(&fds, 0);
+        const ready = try poll_fd.poll(&fds, 0);
         if (ready == 0 or
-            (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) == 0) return null;
-        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+            (fds[0].revents & (poll_fd.POLL.IN | poll_fd.POLL.HUP | poll_fd.POLL.ERR | poll_fd.POLL.NVAL)) == 0) return null;
+        if ((fds[0].revents & (poll_fd.POLL.ERR | poll_fd.POLL.NVAL)) != 0 and terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
 
         var chunk: [512]u8 = undefined;
         defer std.crypto.secureZero(u8, &chunk);
-        const read_len = std.posix.read(fd, &chunk) catch |err| {
+        const read_len = readOauthFd(fd, &chunk) catch |err| {
             if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
         };
@@ -1633,7 +1648,7 @@ fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(io_mod.stdoutFd(), err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -2602,7 +2617,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         try tmp_fx.writeFile(testing.io, .{
             .sub_path = google_session.auth_file_name,
             .data = "{\"schema_version\":1}\n",
-            .flags = .{ .permissions = .fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         });
         try testing.expectError(
             error.InvalidGoogleSession,
@@ -3178,7 +3193,7 @@ test "Google signOutOnDevice removes local login without revoking, and failed di
     defer alloc.free(record_json);
     var rec_file = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
     defer rec_file.close(io_mod.getIo());
     try rec_file.writeStreamingAll(io_mod.getIo(), record_json);
@@ -3440,7 +3455,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     defer alloc.free(record_json);
     var rec_file = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
     defer rec_file.close(io_mod.getIo());
     try rec_file.writeStreamingAll(io_mod.getIo(), record_json);
@@ -3454,7 +3469,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     // Clear the in-process lease on disk to simulate the next retry pass in a new process.
     var rec_file2 = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
     defer rec_file2.close(io_mod.getIo());
     try rec_file2.writeStreamingAll(io_mod.getIo(), record_json);
@@ -3516,9 +3531,9 @@ const StdoutAt = struct {
     saved_pipe: std.posix.Sigaction,
 
     fn point(target: std.posix.fd_t) !StdoutAt {
-        const saved_fd = std.c.dup(std.posix.STDOUT_FILENO);
+        const saved_fd = std.c.dup(io_mod.stdoutFd());
         if (saved_fd < 0) return error.StdoutUnavailable;
-        if (std.c.dup2(target, std.posix.STDOUT_FILENO) < 0) {
+        if (std.c.dup2(target, io_mod.stdoutFd()) < 0) {
             _ = std.c.close(saved_fd);
             return error.StdoutUnavailable;
         }
@@ -3534,7 +3549,7 @@ const StdoutAt = struct {
 
     fn restore(self: StdoutAt) void {
         std.posix.sigaction(std.posix.SIG.PIPE, &self.saved_pipe, null);
-        _ = std.c.dup2(self.saved_fd, std.posix.STDOUT_FILENO);
+        _ = std.c.dup2(self.saved_fd, io_mod.stdoutFd());
         _ = std.c.close(self.saved_fd);
     }
 };

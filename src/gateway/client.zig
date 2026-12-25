@@ -1,3 +1,4 @@
+const poll_fd = @import("../core/shared/poll_fd.zig");
 const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -15402,16 +15403,16 @@ const UnpooledOpenFixture = struct {
     /// `appear_ms` for a connection to arrive.
     fn lateConnection(self: *UnpooledOpenFixture, appear_ms: i32) !Late {
         const zio = io_mod.getIo();
-        var listener = [_]std.posix.pollfd{.{ .fd = self.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&listener, appear_ms) == 0) return .none;
+        var listener = [_]poll_fd.PollFd{.{ .fd = self.server.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if (try poll_fd.poll(&listener, appear_ms) == 0) return .none;
         // A connection that is gone before the accept still arrived, and is
         // no longer open.
         var stream = (try testing_listener.acceptIfWaiting(&self.server, zio)) orelse return .closed;
         defer stream.close(zio);
         // The close fx already made can reach this end a moment after the
         // accept; a connection fx left open never reads end of stream.
-        var peer = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&peer, 2_000) == 0) return error.TestConnectionLeftOpen;
+        var peer = [_]poll_fd.PollFd{.{ .fd = stream.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if (try poll_fd.poll(&peer, 2_000) == 0) return error.TestConnectionLeftOpen;
         var buffer: [64]u8 = undefined;
         var reader = stream.reader(zio, &buffer);
         var byte: [1]u8 = undefined;

@@ -1222,7 +1222,7 @@ test "a /hook test run the way the TUI job runs it leaves the SIGTERM handler al
     const hooks_file = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
     defer alloc.free(hooks_file);
     try io_mod.writeFileAtomic(alloc, hooks_file, text);
-    try std.Io.Dir.cwd().setFilePermissions(io, hooks_file, std.Io.File.Permissions.fromMode(0o600), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io, hooks_file, io_mod.permissionsFromMode(0o600), .{});
 
     var before: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TERM, null, &before);

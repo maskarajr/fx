@@ -438,7 +438,7 @@ test "a refused ChatGPT or Grok /usage sign-in renews only to a newer stored tok
         try home.tmp.dir.writeFile(io_mod.getIo(), .{
             .sub_path = case.file,
             .data = "{\"version\":1,\"access_token\":\"rotated-token\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000,\"account_id\":\"acct_1\"}",
-            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         });
         const renewed = renewFromStore(null, alloc, .{ .scope = case.scope, .rejected = "launch-token", .team = null, .account_id = "acct_1" }).?;
         defer alloc.free(renewed);
@@ -589,7 +589,7 @@ fn writeStoredPlan(home: *stored_login_testing.StoredLoginHome, file: []const u8
     try home.tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = file,
         .data = json,
-        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
 }
 

@@ -233,7 +233,7 @@ const TestFolder = struct {
     fn init() !TestFolder {
         var tmp = testing.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
-        try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+        try tmp.dir.setPermissions(testing.io, io_mod.permissionsFromMode(0o700));
         const fd = std.c.dup(tmp.dir.handle);
         if (fd < 0) return error.TestFolderUnavailable;
         return .{ .tmp = tmp, .folder = .{ .fd = fd } };
@@ -245,10 +245,10 @@ const TestFolder = struct {
     }
 
     fn write(self: *TestFolder, name: []const u8, bytes: []const u8, mode: std.c.mode_t) !void {
-        var file = try self.tmp.dir.createFile(testing.io, name, .{ .permissions = .fromMode(mode) });
+        var file = try self.tmp.dir.createFile(testing.io, name, .{ .permissions = io_mod.permissionsFromMode(mode) });
         defer file.close(testing.io);
         try file.writeStreamingAll(testing.io, bytes);
-        try file.setPermissions(testing.io, .fromMode(mode));
+        try file.setPermissions(testing.io, io_mod.permissionsFromMode(mode));
     }
 
     fn load(self: *TestFolder, name: []const u8, probe: Probe) (Allocator.Error || LoadError)![]u8 {
@@ -296,7 +296,7 @@ test "a key file others can read, link to or replace is refused with its own err
     try folder.tmp.dir.symLink(testing.io, "target.key", "link.key", .{});
     try testing.expectError(error.GatewayEndpointKeyFileNotRegular, folder.load("link.key", plain));
 
-    try folder.tmp.dir.createDir(testing.io, "folder.key", .fromMode(0o700));
+    try folder.tmp.dir.createDir(testing.io, "folder.key", io_mod.permissionsFromMode(0o700));
     try testing.expectError(error.GatewayEndpointKeyFileNotRegular, folder.load("folder.key", plain));
 
     try folder.tmp.dir.hardLink("target.key", folder.tmp.dir, "hard.key", testing.io, .{});

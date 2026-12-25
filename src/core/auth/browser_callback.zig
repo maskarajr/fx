@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const cold_blob = @import("../shared/cold_blob.zig");
@@ -183,15 +184,15 @@ fn listenerReady(
         if (@intFromPtr(listener.socket.handle) == 0) return false;
         return false;
     }
-    var fds = [_]std.posix.pollfd{.{
+    var fds = [_]poll_fd.PollFd{.{
         .fd = listener.socket.handle,
-        .events = std.posix.POLL.IN,
+        .events = poll_fd.POLL.IN,
         .revents = 0,
     }};
-    const ready = try std.posix.poll(&fds, poll_ms);
+    const ready = try poll_fd.poll(&fds, poll_ms);
     if (cancel_flag.cancelled()) return error.Cancelled;
     if (ready == 0) return false;
-    if ((fds[0].revents & std.posix.POLL.IN) == 0) {
+    if ((fds[0].revents & poll_fd.POLL.IN) == 0) {
         return error.OAuthCallbackListenerFailed;
     }
     return true;
@@ -213,9 +214,9 @@ fn requestReadable(
             0
         else
             @intCast(@min(remaining_ms, poll_ms));
-        var fds = [_]std.posix.pollfd{.{
+        var fds = [_]poll_fd.PollFd{.{
             .fd = socket,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
         const outcome = try poll_once.pollOnce(&fds, wait_ms);

@@ -1,3 +1,4 @@
+const io_mod = @import("io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const signal_disposition = @import("signal_disposition.zig");
@@ -83,9 +84,9 @@ fn process_spawn_inheriting_fd(
     defer _ = std.c.posix_spawn_file_actions_destroy(&actions);
 
     try add_cwd_action(&actions, options.cwd, arena);
-    try add_stdio_action(&actions, options.stdin, stdin_pipe, std.posix.STDIN_FILENO, true);
-    try add_stdio_action(&actions, options.stdout, stdout_pipe, std.posix.STDOUT_FILENO, false);
-    try add_stdio_action(&actions, options.stderr, stderr_pipe, std.posix.STDERR_FILENO, false);
+    try add_stdio_action(&actions, options.stdin, stdin_pipe, io_mod.stdinFd(), true);
+    try add_stdio_action(&actions, options.stdout, stdout_pipe, io_mod.stdoutFd(), false);
+    try add_stdio_action(&actions, options.stderr, stderr_pipe, io_mod.stderrFd(), false);
     if (progress_pipe) |pipe| {
         try add_inherit_or_dup(&actions, pipe[1], progress_fileno);
     }

@@ -7,6 +7,7 @@
 //! `takeLine` with fx ask's own paste tracker; every other `[y/N]` prompt
 //! uses `OneShot`.
 
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -93,14 +94,14 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
             }
             break;
         }
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&fds, 0) catch break;
+        var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        const ready = poll_fd.poll(&fds, 0) catch break;
         if (ready == 0) {
             // Everything that waited is read: no cut paste is left behind.
             if (read_cut) |cut| cut.store(false, .release);
             break;
         }
-        if (fds[0].revents & std.posix.POLL.IN == 0) break;
+        if (fds[0].revents & poll_fd.POLL.IN == 0) break;
         var bytes: [4096]u8 = undefined;
         const n = std.posix.read(fd, &bytes) catch break;
         if (n == 0) break;
@@ -123,9 +124,9 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
 }
 
 fn inputWaits(fd: std.posix.fd_t) bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 0) catch return false;
-    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+    const ready = poll_fd.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & poll_fd.POLL.IN != 0;
 }
 
 /// One line from `reader`, which reads terminal or pipe `fd`. A line its
@@ -187,8 +188,8 @@ pub fn pasteModeTerminal() ?std.posix.fd_t {
     if (comptime !has_terminal) return null;
     const io = io_mod.getIo();
     if (!(std.Io.File.stdin().isTty(io) catch false)) return null;
-    if (std.Io.File.stderr().isTty(io) catch false) return std.posix.STDERR_FILENO;
-    if (std.Io.File.stdout().isTty(io) catch false) return std.posix.STDOUT_FILENO;
+    if (std.Io.File.stderr().isTty(io) catch false) return io_mod.stderrFd();
+    if (std.Io.File.stdout().isTty(io) catch false) return io_mod.stdoutFd();
     return null;
 }
 
@@ -228,7 +229,7 @@ pub const OneShot = struct {
     /// it to its end, after the paste's end when one is open.
     line_open: bool = false,
     /// The terminal the prompt reads.
-    fd: std.posix.fd_t = std.posix.STDIN_FILENO,
+    fd: std.posix.fd_t = io_mod.invalidFd(),
     /// Whether `beginSpan` ran, so `endSpan` must run on every path; a test
     /// fails when one does not (`test_open_spans`).
     span_begun: bool = false,
@@ -242,6 +243,7 @@ pub const OneShot = struct {
         if (comptime !has_terminal) return;
         if (self.span) return self.beginInSpan();
         if (!self.readsTerminal()) return;
+        if (io_mod.fdMissing(self.fd)) self.fd = io_mod.stdinFd();
         self.on_terminal = true;
         const drop = dropWaiting(self.fd, &self.marks, null, "before a [y/N] prompt");
         self.takeDrop(drop);
@@ -447,7 +449,7 @@ const close_signals = if (has_terminal) struct {
     /// write(2), sigaction(2), raise(3).
     fn handle(sig: std.posix.SIG) callconv(.c) void {
         process_group.killLive();
-        if (drops_input.load(.acquire)) _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
+        if (drops_input.load(.acquire)) _ = io_mod.dropQueuedInput(io_mod.stdinFd());
         ask_presentation.giveBackTerminal();
         for (signals, old) |each, saved| {
             if (each != sig) continue;

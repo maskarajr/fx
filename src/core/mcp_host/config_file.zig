@@ -580,7 +580,7 @@ test "the profile is replaced durably: a held descriptor keeps the old file, the
     {
         var seed = try fx_dir.openFile(io, "mcp.json", .{ .mode = .read_write });
         defer seed.close(io);
-        try seed.setPermissions(io, std.Io.File.Permissions.fromMode(0o644));
+        try seed.setPermissions(io, io_mod.permissionsFromMode(0o644));
     }
 
     // Hold the pre-save file open. A rename-over leaves this descriptor on the
@@ -603,7 +603,7 @@ test "the profile is replaced durably: a held descriptor keeps the old file, the
     try testing.expectEqualStrings(text, written);
 
     const stat = try fx_dir.statFile(io, "mcp.json", .{ .follow_symlinks = false });
-    try testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(u32, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
 
     var it = fx_dir.iterate();
     var entries: usize = 0;

@@ -21,6 +21,7 @@
 //! effects and reports their results as events, under one mutex, so the
 //! core has one writer. `tests/tla/mcp_call/` checks the core against its
 //! model.
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -718,13 +719,13 @@ fn startLocked(io: std.Io, comptime session_commands: bool) !void {
     errdefer gpa.free(dir_path);
     const socket_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ sweep.socket_name, .{dir_path});
     errdefer gpa.free(socket_path);
-    try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(io, dir_path, io_mod.permissionsFromMode(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
     var live_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = try gpa.dupe(u8, wire.livePath(&live_buffer, socket_path) orelse return error.NameTooLong);
     errdefer gpa.free(live_path);
     // Locked before the socket exists, so a client never meets a socket without it (`wire.live_file`).
-    const live_file = try std.Io.Dir.cwd().createFile(io, live_path, .{ .exclusive = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) });
+    const live_file = try std.Io.Dir.cwd().createFile(io, live_path, .{ .exclusive = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = io_mod.permissionsFromMode(0o600) });
     errdefer live_file.close(io);
     // Ignored: the start already fails with its own error.
     errdefer std.Io.Dir.cwd().deleteFile(io, live_path) catch {};
@@ -906,9 +907,9 @@ fn acceptLoop(comptime handle: fn (std.Io.net.Stream, posix.fd_t) void) void {
         bridge.changed.broadcast(io);
         bridge.mutex.unlock(io);
         if (bridge.stop.load(.acquire)) return;
-        var fds = [_]posix.pollfd{
-            .{ .fd = listener.socket.handle, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
+        var fds = [_]poll_fd.PollFd{
+            .{ .fd = listener.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 },
+            .{ .fd = wake_read, .events = poll_fd.POLL.IN, .revents = 0 },
         };
         const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
             debug_trace.logf("mcp-call", "bridge accept loop ended err={s}", .{@errorName(err)});
@@ -961,9 +962,9 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) 
         bridge.request_polls += 1;
         bridge.changed.broadcast(io);
         bridge.mutex.unlock(io);
-        var fds = [_]posix.pollfd{
-            .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
+        var fds = [_]poll_fd.PollFd{
+            .{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 },
+            .{ .fd = wake_read, .events = poll_fd.POLL.IN, .revents = 0 },
         };
         const outcome = poll_once.pollOnce(&fds, @min(remaining, wake_safety_poll_ms)) catch return error.ReadFailed;
         if (outcome == .interrupted) continue;
@@ -1055,7 +1056,7 @@ fn sendAll(fd: posix.socket_t, bytes: []const u8, stall_ms: u32) bool {
             debug_trace.logf("mcp-call", "reply write stalled for {d} ms after {d} of {d} bytes; the client stopped reading", .{ stall_ms, sent, bytes.len });
             return false;
         }
-        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+        var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
         _ = poll_once.pollOnce(&fds, @min(left, wake_safety_poll_ms)) catch |err| {
             debug_trace.logf("mcp-call", "reply write ended: poll failed err={s}", .{@errorName(err)});
             return false;
@@ -1113,8 +1114,8 @@ const Peek = union(enum) {
 
 /// Peeks at client socket `fd`, given the events a poll reported on it.
 fn peekClient(fd: posix.socket_t, revents: i16) Peek {
-    if ((revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) return .gone;
-    if ((revents & posix.POLL.IN) == 0) return .quiet;
+    if ((revents & (poll_fd.POLL.HUP | poll_fd.POLL.ERR | poll_fd.POLL.NVAL)) != 0) return .gone;
+    if ((revents & poll_fd.POLL.IN) == 0) return .quiet;
     var probe: [1]u8 = undefined;
     const rc = std.c.recv(fd, &probe, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT);
     if (rc == 0) return .gone;
@@ -1138,9 +1139,9 @@ const Watch = struct {
     fn run(self: *Watch) void {
         const io = io_mod.getIo();
         while (!self.done.load(.acquire)) {
-            var fds = [_]posix.pollfd{
-                .{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 },
-                .{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 },
+            var fds = [_]poll_fd.PollFd{
+                .{ .fd = self.fd, .events = poll_fd.POLL.IN, .revents = 0 },
+                .{ .fd = self.wake[0], .events = poll_fd.POLL.IN, .revents = 0 },
             };
             const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
                 debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
@@ -1164,7 +1165,7 @@ const Watch = struct {
                     else => debug_trace.logf("mcp-call", "request={d} client sent bytes after its request line; the watch leaves them unread", .{@backingInt(self.id)}),
                 }
             }
-            var wake_only = [_]posix.pollfd{.{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 }};
+            var wake_only = [_]poll_fd.PollFd{.{ .fd = self.wake[0], .events = poll_fd.POLL.IN, .revents = 0 }};
             _ = posix.poll(&wake_only, poll_ms) catch |err| {
                 debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
                 return;

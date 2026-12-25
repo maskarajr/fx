@@ -5996,7 +5996,7 @@ fn writeStdoutFast(text: []const u8) !void {
     if (comptime builtin.target.os.tag != .windows) {
         var remaining = text;
         while (remaining.len > 0) {
-            const written = std.c.write(std.posix.STDOUT_FILENO, remaining.ptr, remaining.len);
+            const written = std.c.write(io_mod.stdoutFd(), remaining.ptr, remaining.len);
             if (written <= 0) return error.WriteFailed;
             remaining = remaining[@intCast(written)..];
         }
@@ -6010,7 +6010,7 @@ fn writeStderrFast(text: []const u8) !void {
     if (comptime builtin.target.os.tag != .windows) {
         var remaining = text;
         while (remaining.len > 0) {
-            const written = std.c.write(std.posix.STDERR_FILENO, remaining.ptr, remaining.len);
+            const written = std.c.write(io_mod.stderrFd(), remaining.ptr, remaining.len);
             if (written <= 0) return error.WriteFailed;
             remaining = remaining[@intCast(written)..];
         }
@@ -26392,7 +26392,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
     defer alloc.free(hooks_path);
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, io_mod.permissionsFromMode(0o600), .{});
     {
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
         defer listed.deinit();
@@ -26588,7 +26588,7 @@ const HookHeldFixture = struct {
         const hooks_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
         defer alloc.free(hooks_path);
         try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
-        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, io_mod.permissionsFromMode(0o600), .{});
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.home });
         defer listed.deinit();
         _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
@@ -27661,7 +27661,7 @@ test "monitor readmission native App restarts in every mode without a rule and h
     const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
     defer alloc.free(hooks_path);
     try io_mod.writeFileAtomic(alloc, hooks_path, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"monitor\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"true\"}]}]}}");
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, io_mod.permissionsFromMode(0o600), .{});
     {
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
         defer listed.deinit();

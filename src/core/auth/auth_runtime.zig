@@ -851,7 +851,7 @@ test "a cancel during an expired Codex login refresh stays a cancel through prep
     try home.tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
         .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
-        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
     defer alloc.free(trace_path);
@@ -7391,7 +7391,7 @@ const ConfiguredConnectionsHome = struct {
                 "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"}}," ++
                 "\"remote\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:2/v1\",\"auth\":{\"type\":\"none\"}}," ++
                 "\"keyed\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:3/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FIXTURE_UNSET_CONNECTION_KEY\"}}}}",
-            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         });
         self.registry = try config_runtime.loadConfiguredProviders(alloc);
     }
@@ -9566,7 +9566,7 @@ test "performApiKeySave for gateway stores and reloads .stored_key when FX_DISAB
         else => return error.TestExpectedLoadedStoredKey,
     }
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
-    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
 }
 
 test "a stored key file the profile store refuses is named with its own fix, on every surface" {
@@ -9584,7 +9584,7 @@ test "a stored key file the profile store refuses is named with its own fix, on 
     defer io_mod.resetEnvironForTest();
     var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, ".fx");
     defer fx_dir.close();
-    try fx_dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = profile_paths.api_key_file_name, .data = "fxsentinel-f5001-status", .flags = .{ .permissions = .fromMode(0o644) } });
+    try fx_dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = profile_paths.api_key_file_name, .data = "fxsentinel-f5001-status", .flags = .{ .permissions = io_mod.permissionsFromMode(0o644) } });
 
     const unreadable = StatusSnapshot{ .stored_key_status = .unavailable };
     const selected = StatusSnapshot{ .stored_key_status = .unavailable, .required_source = .stored_key };
@@ -9610,7 +9610,7 @@ test "a stored key file the profile store refuses is named with its own fix, on 
     defer profile_paths.resetFxHomeForTest();
     var moved_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(moved_tmp.dir, "fx-profile");
     defer moved_dir.close();
-    try moved_dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = profile_paths.api_key_file_name, .data = "fxsentinel-f5001-moved", .flags = .{ .permissions = .fromMode(0o600) } });
+    try moved_dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = profile_paths.api_key_file_name, .data = "fxsentinel-f5001-moved", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try std.Io.Dir.hardLink(moved_dir.dir, profile_paths.api_key_file_name, moved_tmp.dir, "second-link", io_mod.getIo(), .{});
     const moved_text = (try unreadable.missingHelpFor(alloc, .cli, null)).?;
     defer alloc.free(moved_text);
@@ -9694,7 +9694,7 @@ test "the gateway endpoint key is read again from its file after a refusal, and 
     // Linux, where a path-only handle cannot.
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o700));
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
@@ -9706,7 +9706,7 @@ test "the gateway endpoint key is read again from its file after a refusal, and 
     defer io_mod.resetEnvironForTest();
     const writeKey = struct {
         fn run(dir: std.Io.Dir, key: []const u8) !void {
-            const file = try dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+            const file = try dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = io_mod.permissionsFromMode(0o600) });
             defer file.close(io_mod.getIo());
             try file.writeStreamingAll(io_mod.getIo(), key);
         }
@@ -9739,7 +9739,7 @@ test "the gateway endpoint key is read again from its file after a refusal, and 
     try std.testing.expectEqualStrings("vck_second", stored.token);
 
     // A key file that can no longer be used fails the read; nothing stands in.
-    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", .fromMode(0o644), .{});
+    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", io_mod.permissionsFromMode(0o644), .{});
     try std.testing.expectError(error.GatewayEndpointKeyFileInsecure, refreshCredentialForAccount(transport, alloc, source, .reload, null, null));
 }
 
@@ -9750,10 +9750,10 @@ test "choosing another Gateway sign-in while the gateway endpoint is set keeps t
     // Linux, where a path-only handle cannot.
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o700));
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
     {
-        const file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        const file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = io_mod.permissionsFromMode(0o600) });
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), "vck_endpoint\n");
     }

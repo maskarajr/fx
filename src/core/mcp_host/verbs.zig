@@ -3,6 +3,7 @@
 //! differ only in their surface, which decides `--json`, how `login` waits,
 //! and the name hints use, and in the `Hosts` they hand in.
 
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1196,7 +1197,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
         return;
     }
     // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp add of a server that needs a login, with stdin on a hung-up pty, ends quietly, keeps the server, and opens no browser").
-    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(io_mod.stdinFd(), io_mod.stdoutFd());
     try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try fmt_rt.print(c.out, "{s} needs a login.\n", .{name});
     try c.out.flush();
@@ -1510,7 +1511,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
     // stdin on a hung-up pty prints no address and ends quietly", and "fx mcp login --no-browser with stdin
     // on a hung-up pty and its callback port in use ends quietly with 129", where a bind would have
     // reported `CallbackPortInUse`).
-    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(io_mod.stdinFd(), io_mod.stdoutFd());
     try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
@@ -1544,7 +1545,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
     const name = waiter.name;
     var line: std.ArrayList(u8) = .empty;
     while (true) {
-        if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        if (c.surface == .cli) try login_flow.failIfTerminalHungUp(io_mod.stdinFd(), io_mod.stdoutFd());
         var done: ?bool = null;
         var unchecked = false;
         var url: ?[]const u8 = null;
@@ -1616,9 +1617,9 @@ fn readPasted(arena: Allocator, line: *std.ArrayList(u8)) !?[]const u8 {
         line.replaceRangeAssumeCapacity(0, end + 1, &.{});
         return if (copy.len == 0) null else copy;
     }
-    var fds = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
-    if (try std.posix.poll(&fds, 100) == 0) return null;
-    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, pasteReadGone, sleepPasteSlice);
+    var fds = [_]poll_fd.PollFd{.{ .fd = io_mod.stdinFd(), .events = poll_fd.POLL.IN, .revents = 0 }};
+    if (try poll_fd.poll(&fds, 100) == 0) return null;
+    return readPastedFrom(arena, line, io_mod.stdinFd(), std.posix.read, pasteReadGone, sleepPasteSlice);
 }
 
 /// Whether a paste read that failed, or ended, means the terminal hung up. End of
@@ -1693,7 +1694,7 @@ test "a failed paste read on a terminal that is gone ends the login as a hang-up
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readEio, goneYes, CountingSleep.sleep));
+    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, io_mod.stdinFd(), readEio, goneYes, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 
@@ -1702,7 +1703,7 @@ test "a failed paste read on a terminal that is still there waits one slice befo
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    try testing.expectEqual(@as(?[]const u8, null), try readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readEio, goneNo, CountingSleep.sleep));
+    try testing.expectEqual(@as(?[]const u8, null), try readPastedFrom(arena_state.allocator(), &line, io_mod.stdinFd(), readEio, goneNo, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 1), CountingSleep.calls);
 }
 
@@ -1711,7 +1712,7 @@ test "a paste read of zero bytes waits one slice and keeps waiting for the brows
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    try testing.expectEqual(@as(?[]const u8, null), try readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readNothing, goneNo, CountingSleep.sleep));
+    try testing.expectEqual(@as(?[]const u8, null), try readPastedFrom(arena_state.allocator(), &line, io_mod.stdinFd(), readNothing, goneNo, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 1), CountingSleep.calls);
 }
 
@@ -1720,7 +1721,7 @@ test "a complete pasted line is returned without its line break, without sleepin
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    const pasted = (try readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readPastedLine, goneNo, CountingSleep.sleep)).?;
+    const pasted = (try readPastedFrom(arena_state.allocator(), &line, io_mod.stdinFd(), readPastedLine, goneNo, CountingSleep.sleep)).?;
     try testing.expectEqualStrings("abc", pasted);
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
@@ -1730,7 +1731,7 @@ test "a paste read at end of file on a terminal that hung up ends the login as a
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readNothing, goneYes, CountingSleep.sleep));
+    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, io_mod.stdinFd(), readNothing, goneYes, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 

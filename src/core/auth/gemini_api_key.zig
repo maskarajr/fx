@@ -303,7 +303,7 @@ test "gemini key saves, loads, checks presence, and deletes with FX_DISABLE_KEYC
 
     try std.testing.expectEqual(host.SecretStorePresence.present, presence());
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.gemini_api_key_file_name, .{});
-    try std.testing.expect(stat.permissions.toMode() & 0o777 == 0o600);
+    try std.testing.expect(io_mod.permissionsMode(stat.permissions) & 0o777 == 0o600);
 
     const read_back = (try load(alloc)) orelse return error.TestUnexpectedMissingGeminiKey;
     defer secret.zeroAndFree(alloc, read_back);
@@ -329,7 +329,7 @@ test "gemini key file refusal stays distinguishable from absence" {
     try save(alloc, "AIza-gemini-secret-value");
     for ([_]std.posix.mode_t{ 0o640, 0o604, 0o644 }) |mode| {
         var file = try tmp.dir.openFile(std.testing.io, ".fx/" ++ profile_paths.gemini_api_key_file_name, .{ .mode = .read_write });
-        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(mode));
+        try file.setPermissions(std.testing.io, io_mod.permissionsFromMode(mode));
         file.close(std.testing.io);
 
         try std.testing.expectEqual(host.SecretStorePresence.unavailable, presence());
@@ -339,7 +339,7 @@ test "gemini key file refusal stays distinguishable from absence" {
     // fx never deletes a file it refused: the person's fix decides.
     try std.testing.expectError(error.StoredKeyWriteFailed, delete(alloc));
     var file = try tmp.dir.openFile(std.testing.io, ".fx/" ++ profile_paths.gemini_api_key_file_name, .{ .mode = .read_write });
-    try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o600));
+    try file.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o600));
     file.close(std.testing.io);
     try std.testing.expect(try delete(alloc));
     try std.testing.expect((try load(alloc)) == null);
@@ -428,7 +428,7 @@ test "gemini key presence reads each chunk edge exactly" {
     for (sizes) |size| {
         var file = try tmp.dir.createFile(std.testing.io, rel, .{
             .truncate = true,
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
+            .permissions = io_mod.permissionsFromMode(0o600),
         });
         try file.writeStreamingAll(std.testing.io, key[0..size]);
         file.close(std.testing.io);
@@ -483,7 +483,7 @@ test "gemini key accepts and loads an exact max_key_file_bytes 0600 key file" {
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/" ++ profile_paths.gemini_api_key_file_name,
         .data = over_key,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     try std.testing.expectEqual(host.SecretStorePresence.unavailable, presence());
     try std.testing.expectError(error.StoredKeyUnreadable, load(alloc));
@@ -522,7 +522,7 @@ test "a gemini key an older fx saved, with no lock file yet, is deleted, and one
 
     const key_path = ".fx/" ++ profile_paths.gemini_api_key_file_name;
     try tmp.dir.createDirPath(std.testing.io, ".fx");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = key_path, .data = "fxsentinel-d4-older-gemini\n", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = key_path, .data = "fxsentinel-d4-older-gemini\n", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try std.Io.Dir.hardLink(tmp.dir, key_path, tmp.dir, "elsewhere", std.testing.io, .{});
 
     // fx never deletes a file it refused, and says why.
@@ -545,7 +545,7 @@ test "loading the Gemini key file gives back no block that still holds the key, 
     // A key as saved, and one with the spaces a hand edit leaves, which the
     // load trims into a copy.
     for ([_][]const u8{ key, "  " ++ key ++ "\n" }) |text| {
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.gemini_api_key_file_name, .data = text, .flags = .{ .permissions = .fromMode(0o600) } });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.gemini_api_key_file_name, .data = text, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const alloc = scan.allocator();
         const loaded = (try loadFromDir(alloc, &tmp.dir)) orelse return error.TestUnexpectedMissingGeminiKey;
@@ -555,7 +555,7 @@ test "loading the Gemini key file gives back no block that still holds the key, 
     }
 
     const over = key ++ @as([128]u8, @splat('k'));
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.gemini_api_key_file_name, .data = over, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.gemini_api_key_file_name, .data = over, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(scan.allocator(), &tmp.dir));
     try scan.expectWiped();

@@ -1144,7 +1144,7 @@ fn validatePreimage(
             const expected_identity = prepared.policy_targets.items[0].expected_identity orelse
                 break :blk .stale;
             if (!identityEql(actual_identity, expected_identity)) break :blk .stale;
-            if (require_writable and stat.permissions.toMode() & 0o222 == 0) break :blk .io_failure;
+            if (require_writable and io_mod.permissionsMode(stat.permissions) & 0o222 == 0) break :blk .io_failure;
             if (expected_permissions) |permissions| {
                 if (io_mod.statModeBits(stat) != io_mod.permissionsMode(permissions)) break :blk .stale;
             }

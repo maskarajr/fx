@@ -1,5 +1,6 @@
 //! Accepting on a test server's listener so its thread can always be stopped.
 
+const poll_fd = @import("poll_fd.zig");
 const std = @import("std");
 const io_mod = @import("io.zig");
 const net_connect = @import("net_connect.zig");
@@ -47,9 +48,9 @@ fn acceptUntilStop(
     stopping: *const std.atomic.Value(bool),
     on_gone: OnGone,
 ) AcceptError!?std.Io.net.Stream {
-    var fds = [_]posix.pollfd{.{
+    var fds = [_]poll_fd.PollFd{.{
         .fd = server.socket.handle,
-        .events = posix.POLL.IN,
+        .events = poll_fd.POLL.IN,
         .revents = 0,
     }};
     while (!stopping.load(.seq_cst)) {
@@ -461,7 +462,7 @@ test "the report of a gone connection names the port, the poll result and the ac
     var buffer: [gone_message_max]u8 = undefined;
     try std.testing.expectEqualStrings(
         "poll reported a connection on port 43210 (revents 0x1), but accept found none (AGAIN)",
-        try goneMessage(&buffer, 43210, posix.POLL.IN, .AGAIN),
+        try goneMessage(&buffer, 43210, poll_fd.POLL.IN, .AGAIN),
     );
 }
 

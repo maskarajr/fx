@@ -1610,13 +1610,13 @@ test "v2 snapshot fits all 16 max-valid entries without silent truncation and re
     {
         var ro_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
         defer ro_file.close(io_mod.getIo());
-        try ro_file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o400));
+        try ro_file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o400));
     }
     defer {
         if (std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{})) |f| {
             var rw = f;
             defer rw.close(io_mod.getIo());
-            rw.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o600)) catch |err|
+            rw.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o600)) catch |err|
                 std.log.warn("could not restore monitor fixture permissions: {s}", .{@errorName(err)});
         } else |_| {}
     }

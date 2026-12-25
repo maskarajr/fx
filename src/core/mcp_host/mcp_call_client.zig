@@ -1004,7 +1004,7 @@ const TestBridgeDir = struct {
         io.random(&suffix);
         const dir = try std.testing.allocator.print("/tmp/fxmc-{s}", .{std.fmt.bytesToHex(suffix, .lower)});
         errdefer std.testing.allocator.free(dir);
-        try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+        try std.Io.Dir.cwd().createDir(io, dir, io_mod.permissionsFromMode(0o700));
         const socket = try std.testing.allocator.print("{s}/s", .{dir});
         errdefer std.testing.allocator.free(socket);
         const live = try std.testing.allocator.print("{s}/{s}", .{ dir, wire.live_file });

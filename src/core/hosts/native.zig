@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("host.zig");
@@ -106,14 +107,18 @@ fn writeClipboardText(
 /// again, so signals cannot stretch the copy past it ("native clipboard copy
 /// keeps its deadline while signals interrupt the wait for room").
 fn waitWritable(fd: std.posix.fd_t, remaining_ms: i64) !void {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
     switch (poll_once.pollOnce(&fds, remaining_ms) catch return error.WriteFailed) {
         .timed_out => return error.WriteTimeout,
         .ready, .interrupted => {},
     }
 }
 
-fn setNonBlocking(fd: std.posix.fd_t) !void {
+fn setNonBlockingWindows(fd: std.posix.fd_t) !void {
+    _ = fd;
+}
+
+fn setNonBlockingPosix(fd: std.posix.fd_t) !void {
     const current = while (true) {
         const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
         switch (std.posix.errno(rc)) {
@@ -129,6 +134,8 @@ fn setNonBlocking(fd: std.posix.fd_t) !void {
         else => return error.FileControlFailed,
     };
 }
+
+const setNonBlocking = if (builtin.target.os.tag == .windows) setNonBlockingWindows else setNonBlockingPosix;
 
 const ClipboardProcessResult = struct {
     term: std.process.Child.Term,

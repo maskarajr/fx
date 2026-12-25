@@ -12,30 +12,50 @@
 //! terminal session (`process_group.zig`, `darwin_process_spawn.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// The signals that close, cancel, or suspend a program, which every child
 /// fx starts gets at their default.
-pub const child_default_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT, .TSTP };
+pub const child_default_signals = if (builtin.target.os.tag == .windows)
+    [_]std.posix.SIG{ .INT, .TERM }
+else
+    [_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT, .TSTP };
 
 /// Puts each of `child_default_signals` at its default. A forked child runs
 /// it before its exec, so it calls only sigaction(2), which is
 /// async-signal-safe.
-pub fn defaultChildSignals() callconv(.c) void {
+fn defaultChildSignalsWindows() callconv(.c) void {}
+
+fn defaultChildSignalsPosix() callconv(.c) void {
     const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
     for (child_default_signals) |sig| std.posix.sigaction(sig, &default, null);
 }
 
-/// `child_default_signals` as a set, for `posix_spawnattr_setsigdefault`.
-pub fn childDefaultSignalSet() std.posix.sigset_t {
+pub const defaultChildSignals = if (builtin.target.os.tag == .windows) defaultChildSignalsWindows else defaultChildSignalsPosix;
+
+fn childDefaultSignalSetWindows() std.posix.sigset_t {
+    return std.mem.zeroes(std.posix.sigset_t);
+}
+
+fn childDefaultSignalSetPosix() std.posix.sigset_t {
     var set = std.posix.sigemptyset();
     for (child_default_signals) |sig| std.posix.sigaddset(&set, sig);
     return set;
 }
 
+/// `child_default_signals` as a set, for `posix_spawnattr_setsigdefault`.
+pub const childDefaultSignalSet = if (builtin.target.os.tag == .windows) childDefaultSignalSetWindows else childDefaultSignalSetPosix;
+
 /// Installs `action` for `sig` unless `sig` is ignored, and returns the
 /// action it replaced, for the caller to put back. Null means `sig` stays
 /// ignored and there is nothing to put back.
-pub fn installUnlessIgnored(sig: std.posix.SIG, action: *const std.posix.Sigaction) ?std.posix.Sigaction {
+fn installUnlessIgnoredWindows(sig: std.posix.SIG, action: *const std.posix.Sigaction) ?std.posix.Sigaction {
+    _ = sig;
+    _ = action;
+    return null;
+}
+
+fn installUnlessIgnoredPosix(sig: std.posix.SIG, action: *const std.posix.Sigaction) ?std.posix.Sigaction {
     var current: std.posix.Sigaction = undefined;
     std.posix.sigaction(sig, null, &current);
     if (current.handler.handler == std.posix.SIG.IGN) return null;
@@ -43,6 +63,8 @@ pub fn installUnlessIgnored(sig: std.posix.SIG, action: *const std.posix.Sigacti
     std.posix.sigaction(sig, action, &previous);
     return previous;
 }
+
+pub const installUnlessIgnored = if (builtin.target.os.tag == .windows) installUnlessIgnoredWindows else installUnlessIgnoredPosix;
 
 fn testHandler(_: std.posix.SIG) callconv(.c) void {}
 

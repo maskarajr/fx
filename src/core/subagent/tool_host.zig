@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const execution_observation = @import("../agent/runtime/observation.zig");
 const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
@@ -5382,8 +5383,8 @@ test "the host writes one byte to its quiet wake when its last work completes, f
             .stopped => try held.stop("reviewer"),
         }
         try waitUntilQuiet(held.runtime);
-        var fds = [_]std.posix.pollfd{.{ .fd = wake[0], .events = std.posix.POLL.IN, .revents = 0 }};
-        std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0)) catch |err| {
+        var fds = [_]poll_fd.PollFd{.{ .fd = wake[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+        std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&fds, 0)) catch |err| {
             std.debug.print("no quiet wake when the work {t}\n", .{end});
             return err;
         };

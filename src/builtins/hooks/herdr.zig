@@ -3,6 +3,7 @@
 //! The main loop keeps one request in flight. Each pass checks for a reply
 //! without waiting, so reports stay ordered without a dedicated thread.
 
+const poll_fd = @import("../../core/shared/poll_fd.zig");
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -10,6 +11,17 @@ const net_connect = @import("../../core/shared/net_connect.zig");
 const poll_once = @import("../../core/shared/poll_once.zig");
 const signal_storm = @import("../../core/shared/testing_signal_storm.zig");
 const host_target = @import("../../core/hosts/target.zig");
+const builtin = @import("builtin");
+
+fn sendFlags() u32 {
+    if (comptime builtin.target.os.tag == .windows) return 0;
+    return std.posix.MSG.NOSIGNAL;
+}
+
+fn recvFlags() u32 {
+    if (comptime builtin.target.os.tag == .windows) return 0;
+    return std.posix.MSG.DONTWAIT;
+}
 const jsonrpc = @import("../../acp/jsonrpc.zig");
 
 pub const State = enum { idle, working, blocked };
@@ -124,7 +136,7 @@ const Sender = struct {
             return null;
         };
         // Never retry a partial line. Closing this socket discards the incomplete request.
-        const sent = std.c.send(fd, line.bytes.ptr, line.bytes.len, std.posix.MSG.NOSIGNAL);
+        const sent = std.c.send(fd, line.bytes.ptr, line.bytes.len, sendFlags());
         if (sent != line.bytes.len) {
             std.Io.Threaded.closeFd(fd);
             debug_trace.logf("herdr", "send failed kind={s} err=WriteFailed", .{@tagName(line.kind)});
@@ -295,7 +307,7 @@ fn clampStatus(custom_status: ?[]const u8) ?[]const u8 {
 /// Read at most one chunk per pass, even when the peer streams without a newline.
 fn responseFinished(fd: std.posix.fd_t) bool {
     var buffer: [512]u8 = undefined;
-    const count = std.c.recv(fd, &buffer, buffer.len, std.posix.MSG.DONTWAIT);
+    const count = std.c.recv(fd, &buffer, buffer.len, @intCast(recvFlags()));
     if (count < 0) return switch (std.posix.errno(count)) {
         .INTR, .AGAIN => false,
         else => true,
@@ -308,7 +320,7 @@ fn drainResponse(socket: std.posix.socket_t, deadline_ms: i64) void {
     while (true) {
         const remaining = deadline_ms - io_mod.awakeMilliTimestamp();
         if (remaining <= 0) return;
-        var fds = [_]std.posix.pollfd{.{ .fd = socket, .events = std.posix.POLL.IN, .revents = 0 }};
+        var fds = [_]poll_fd.PollFd{.{ .fd = socket, .events = poll_fd.POLL.IN, .revents = 0 }};
         switch (poll_once.pollOnce(&fds, remaining) catch return) {
             .interrupted => continue,
             .timed_out => return,

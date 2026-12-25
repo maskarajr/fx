@@ -402,7 +402,7 @@ test "the peer path check takes this fx's own file, and no other file at the nam
     const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir_path);
     // What an update can leave at the name the kernel gives the replaced fx.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other (deleted)", .data = "", .flags = .{ .permissions = .fromMode(0o755) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other (deleted)", .data = "", .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) } });
     const other = try std.Io.Dir.path.join(alloc, &.{ dir_path, "other (deleted)" });
     defer alloc.free(other);
     try std.testing.expect(!onDiskPathIsThisFx(other));
@@ -422,7 +422,7 @@ test "two names of a file fx may run but not read are one file" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "fx", .data = "" });
     try tmp.dir.hardLink("fx", tmp.dir, "fx (deleted)", io, .{});
-    try tmp.dir.setFilePermissions(io, "fx", .fromMode(0o111), .{});
+    try tmp.dir.setFilePermissions(io, "fx", io_mod.permissionsFromMode(0o111), .{});
     // A process that may read any file, such as root, cannot show this.
     if (tmp.dir.openFile(io, "fx", .{})) |file| {
         file.close(io);

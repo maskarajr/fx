@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -558,12 +559,12 @@ fn foregroundRequestAtDeadline(
 
 fn foregroundSessionOwnerAlive() bool {
     if (comptime builtin.target.os.tag == .windows) return true;
-    var poll_fds = [_]std.posix.pollfd{.{
-        .fd = std.posix.STDIN_FILENO,
-        .events = std.posix.POLL.IN,
+    var poll_fds = [_]poll_fd.PollFd{.{
+        .fd = io_mod.stdinFd(),
+        .events = poll_fd.POLL.IN,
         .revents = 0,
     }};
-    return (std.posix.poll(&poll_fds, 0) catch return false) == 0;
+    return (poll_fd.poll(&poll_fds, 0) catch return false) == 0;
 }
 
 const ChildWaiter = struct {
@@ -2102,15 +2103,15 @@ fn waitForForegroundSessionReady(
             io_mod.sleep(@as(u64, @intCast(poll_timeout_ms)) * std.time.ns_per_ms);
             continue;
         }
-        var poll_fds = [_]std.posix.pollfd{.{
+        var poll_fds = [_]poll_fd.PollFd{.{
             .fd = ready_read.handle,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
         if (try poll_once.pollOnce(&poll_fds, poll_timeout_ms) != .ready) continue;
 
         const revents = poll_fds[0].revents;
-        if ((revents & std.posix.POLL.IN) != 0) {
+        if ((revents & poll_fd.POLL.IN) != 0) {
             var marker: [1]u8 = undefined;
             const marker_len = try std.posix.read(ready_read.handle, &marker);
             if (marker_len == 0) return error.ForegroundSessionSetupFailed;
@@ -2119,7 +2120,7 @@ fn waitForForegroundSessionReady(
             }
             return;
         }
-        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+        if ((revents & (poll_fd.POLL.HUP | poll_fd.POLL.ERR | poll_fd.POLL.NVAL)) != 0) {
             return error.ForegroundSessionSetupFailed;
         }
     }
@@ -8323,12 +8324,12 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     } });
     try std.testing.expectEqual(true, observer.waiter.isReady());
     try std.testing.expectEqual(true, remainingProcessGroupAlive(pgid));
-    var pre_fds = [_]std.posix.pollfd{.{
+    var pre_fds = [_]poll_fd.PollFd{.{
         .fd = observer.stderr.handle,
-        .events = std.posix.POLL.IN,
+        .events = poll_fd.POLL.IN,
         .revents = 0,
     }};
-    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pre_fds, 0));
+    try std.testing.expectEqual(@as(usize, 0), try poll_fd.poll(&pre_fds, 0));
 
     aborted = true;
     observer.abort(pgid);
@@ -8340,14 +8341,14 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     while (true) {
         const remaining_ms = eof_deadline_ms - io_mod.milliTimestamp();
         if (remaining_ms <= 0) break;
-        var poll_fds = [_]std.posix.pollfd{.{
+        var poll_fds = [_]poll_fd.PollFd{.{
             .fd = observer.stderr.handle,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
-        if (try std.posix.poll(&poll_fds, @intCast(remaining_ms)) == 0) break;
+        if (try poll_fd.poll(&poll_fds, @intCast(remaining_ms)) == 0) break;
         const revents = poll_fds[0].revents;
-        if ((revents & std.posix.POLL.IN) != 0) {
+        if ((revents & poll_fd.POLL.IN) != 0) {
             var buf: [64]u8 = undefined;
             if (try std.posix.read(observer.stderr.handle, &buf) == 0) {
                 eof_reached = true;
@@ -8355,7 +8356,7 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
             }
             continue;
         }
-        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+        if ((revents & (poll_fd.POLL.HUP | poll_fd.POLL.ERR)) != 0) {
             eof_reached = true;
             break;
         }
@@ -8587,8 +8588,8 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     var line_buf: [128]u8 = undefined;
     var line_len: usize = 0;
     while (line_len < line_buf.len) {
-        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
+        var pfd = [_]poll_fd.PollFd{.{ .fd = out_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if ((try poll_fd.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8609,8 +8610,8 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     try target.stdin.?.writeStreamingAll(io, "\n");
     line_len = 0;
     while (line_len < line_buf.len) {
-        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
+        var pfd = [_]poll_fd.PollFd{.{ .fd = out_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if ((try poll_fd.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8622,8 +8623,8 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     grandchild_pid = g_pid;
     line_len = 0;
     while (line_len < line_buf.len) {
-        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
+        var pfd = [_]poll_fd.PollFd{.{ .fd = out_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if ((try poll_fd.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;

@@ -74,7 +74,7 @@ pub fn load(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, max_bytes: u
     };
     defer file.close(io);
     const stat = try file.stat(io);
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o777 != 0o600) return .refused;
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o777 != 0o600) return .refused;
     // The JSON escapes of the text fit in six bytes for each of its bytes.
     const limit = max_bytes *| 6 +| 128;
     if (stat.size > limit) return .refused;
@@ -139,7 +139,7 @@ const PrivateFolder = struct {
     fn init() !PrivateFolder {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
-        try tmp.dir.createDir(testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+        try tmp.dir.createDir(testing.io, "session", io_mod.permissionsFromMode(0o700));
         const dir = try tmp.dir.openDir(testing.io, "session", .{ .iterate = true });
         return .{ .tmp = tmp, .dir = .{ .dir = dir } };
     }
@@ -164,7 +164,7 @@ test "a stored draft reads back as it was typed, keys included, from a 0600 file
     const typed = "fix the bug \u{e9}\nmy key is sk-test-123 \"quoted\"";
     try tmp.storeText(typed, test_max_bytes, 1_000);
     const stat = try tmp.dir.dir.statFile(testing.io, file_name, .{});
-    try testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(u32, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
     const loaded = try tmp.loadText(2_000);
     defer if (loaded == .text) testing.allocator.free(loaded.text);
     try testing.expectEqualStrings(typed, loaded.text);
@@ -197,12 +197,12 @@ test "a draft file others can read, or a folder others can enter, is refused" {
     defer tmp.deinit();
     try tmp.storeText("secret plan", test_max_bytes, 1_000);
     var file = try tmp.dir.dir.openFile(testing.io, file_name, .{ .mode = .read_write });
-    try file.setPermissions(testing.io, std.Io.File.Permissions.fromMode(0o644));
+    try file.setPermissions(testing.io, io_mod.permissionsFromMode(0o644));
     file.close(testing.io);
     try testing.expectEqual(Loaded.refused, try tmp.loadText(2_000));
 
     try tmp.storeText("private again", test_max_bytes, 3_000);
-    try tmp.dir.dir.setPermissions(testing.io, std.Io.File.Permissions.fromMode(0o755));
+    try tmp.dir.dir.setPermissions(testing.io, io_mod.permissionsFromMode(0o755));
     try testing.expectEqual(Loaded.refused, try tmp.loadText(3_100));
     try testing.expectError(error.PrivateStatePermissionsUnsupported, tmp.storeText("more", test_max_bytes, 3_200));
 }

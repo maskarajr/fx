@@ -13,6 +13,7 @@
 //! end. A run where fx still waits after the last delivery ends with a
 //! hang-up, and the shell then gets nothing.
 
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -388,10 +389,10 @@ fn runPath(shared: *Shared, fd: std.posix.fd_t) void {
 /// reports what it read to the span (`login_flow.stdin_watch`).
 fn signInReader(question: *OneShot, fd: std.posix.fd_t) void {
     for (0..3) |_| {
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&fds, 20) catch return;
+        var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        const ready = poll_fd.poll(&fds, 20) catch return;
         if (ready == 0) continue;
-        if (fds[0].revents & std.posix.POLL.IN == 0) return;
+        if (fds[0].revents & poll_fd.POLL.IN == 0) return;
         var chunk: [512]u8 = undefined;
         const n = std.posix.read(fd, &chunk) catch return;
         if (n == 0) return;
@@ -414,8 +415,8 @@ fn readForShell(fd: std.posix.fd_t, master: std.posix.fd_t, out: []u8) !usize {
     var len: usize = 0;
     while (!std.mem.endsWith(u8, buffer[0..len], shell_read_end)) {
         if (len == buffer.len) return error.ShellGotBytesNeverSent;
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, shell_read_deadline_ms) == 0) return error.ShellReadEndNeverCame;
+        var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if (try poll_fd.poll(&fds, shell_read_deadline_ms) == 0) return error.ShellReadEndNeverCame;
         const n = try std.posix.read(fd, buffer[len..]);
         if (n == 0) return error.ShellReadEndNeverCame;
         len += n;

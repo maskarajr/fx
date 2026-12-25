@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -386,6 +387,7 @@ pub const Tracker = struct {
     /// `true` when the scan completed, or `false` when lineage scanning is
     /// unsupported or `Effects.list` failed with a non-OOM error.
     fn refreshLineageProcessesWith(self: *Tracker, comptime Effects: type) !bool {
+        if (comptime builtin.target.os.tag == .windows) return false;
         if (!Effects.lineageScanSupported()) return false;
         var pids: std.ArrayList(std.posix.pid_t) = .empty;
         defer pids.deinit(self.alloc);
@@ -556,7 +558,7 @@ pub const Tracker = struct {
         preserved_group: ?std.posix.pid_t,
         comptime Effects: type,
     ) DeliverySummary {
-        if (signal != std.posix.SIG.KILL) {
+        if (signal != io_mod.forceStopSignal()) {
             return self.signalProcessesOnceWith(signal, preserved_group, Effects);
         }
         self.stopProcessesWith(preserved_group, Effects);
@@ -576,11 +578,12 @@ pub const Tracker = struct {
         comptime Effects: type,
     ) void {
         var summary: DeliverySummary = .{};
+        const stop_signal = io_mod.stopSignal() orelse return;
         if (self.root) |*root| {
-            self.signalTrackedProcessWith(root, std.posix.SIG.STOP, preserved_group, &summary, Effects);
+            self.signalTrackedProcessWith(root, stop_signal, preserved_group, &summary, Effects);
         }
         for (self.processes.items) |*process| {
-            self.signalTrackedProcessWith(process, std.posix.SIG.STOP, preserved_group, &summary, Effects);
+            self.signalTrackedProcessWith(process, stop_signal, preserved_group, &summary, Effects);
         }
     }
 
@@ -635,7 +638,8 @@ pub const Tracker = struct {
     ) void {
         if (!process.stopped) return;
         process.stopped = false;
-        self.signalTrackedProcessWith(process, std.posix.SIG.CONT, null, summary, Effects);
+        const cont_signal = io_mod.continueSignal() orelse return;
+        self.signalTrackedProcessWith(process, cont_signal, null, summary, Effects);
     }
 
     fn signalTrackedProcessWith(
@@ -670,8 +674,10 @@ pub const Tracker = struct {
             },
         };
         summary.delivered += 1;
-        if (signal == std.posix.SIG.STOP) process.stopped = true;
-        if (signal == std.posix.SIG.KILL) process.stopped = false;
+        if (io_mod.stopSignal()) |stop_signal| {
+            if (signal == stop_signal) process.stopped = true;
+        }
+        if (signal == io_mod.forceStopSignal()) process.stopped = false;
     }
 
     pub fn anyAlive(self: *Tracker) bool {
@@ -716,7 +722,7 @@ pub const Tracker = struct {
         command_session: std.posix.pid_t,
         comptime Effects: type,
     ) CompletionDelivery {
-        if (signal != std.posix.SIG.KILL) {
+        if (signal != io_mod.forceStopSignal()) {
             return self.signalAttachedOnceWith(signal, command_session, Effects);
         }
         self.stopAttachedWith(command_session, Effects);
@@ -733,11 +739,12 @@ pub const Tracker = struct {
         comptime Effects: type,
     ) void {
         var result: CompletionDelivery = .{};
+        const stop_signal = io_mod.stopSignal() orelse return;
         if (self.root) |*root| {
-            self.signalIfAttachedWith(root, std.posix.SIG.STOP, command_session, &result, Effects);
+            self.signalIfAttachedWith(root, stop_signal, command_session, &result, Effects);
         }
         for (self.processes.items) |*process| {
-            self.signalIfAttachedWith(process, std.posix.SIG.STOP, command_session, &result, Effects);
+            self.signalIfAttachedWith(process, stop_signal, command_session, &result, Effects);
         }
     }
 
@@ -907,7 +914,7 @@ pub const Tracker = struct {
             debug_trace.logf(
                 "process_tree",
                 "scan skipped a process it cannot read pid={d}",
-                .{pid},
+                .{io_mod.pidNumber(pid)},
             );
         }
         self.scan_incomplete = true;
@@ -1291,7 +1298,7 @@ fn endSessionWith(
     defer tracker.deinit();
     for (0..session_end_passes) |_| {
         if (try tracker.trackSessionWith(session, &summary, Effects) == 0) return summary;
-        const pass_summary = tracker.signalProcessesWith(std.posix.SIG.KILL, null, Effects);
+        const pass_summary = tracker.signalProcessesWith(io_mod.forceStopSignal(), null, Effects);
         summary.delivered += pass_summary.delivered;
         summary.incomplete = summary.incomplete or pass_summary.incomplete;
     }
@@ -1547,7 +1554,12 @@ fn listProcessIds(alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) !void 
     switch (builtin.target.os.tag) {
         .linux => try listLinuxProcessIds(alloc, out),
         .macos => try listMacOSProcessIds(alloc, out),
-        else => return error.ProcessTreeUnsupported,
+        else => {
+            // Keep `OutOfMemory` in the error set so callers can still match it
+            // on platforms that never list processes.
+            try out.ensureTotalCapacity(alloc, out.items.len);
+            return error.ProcessTreeUnsupported;
+        },
     }
 }
 
@@ -1889,28 +1901,29 @@ const child_dumped_code: i32 = 3; // CLD_DUMPED
 pub fn waitUntilExitedUncollected(pid: std.posix.pid_t) !ChildEnd {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
         return error.ProcessTreeUnsupported;
-    }
-    if (pid <= 0) return error.WaitForChildFailed;
-    var info: std.c.siginfo_t = undefined;
-    while (true) {
-        @memset(std.mem.asBytes(&info), 0);
-        const result = waitid(wait_for_pid, @intCast(pid), &info, wait_exited | wait_leave_waitable);
-        switch (std.c.errno(result)) {
-            .SUCCESS => if (reportsExit(info.code)) break,
-            .INTR => continue,
-            else => return error.WaitForChildFailed,
+    } else {
+        if (pid <= 0) return error.WaitForChildFailed;
+        var info: std.c.siginfo_t = undefined;
+        while (true) {
+            @memset(std.mem.asBytes(&info), 0);
+            const result = waitid(wait_for_pid, @intCast(pid), &info, wait_exited | wait_leave_waitable);
+            switch (std.c.errno(result)) {
+                .SUCCESS => if (reportsExit(info.code)) break,
+                .INTR => continue,
+                else => return error.WaitForChildFailed,
+            }
+            // macOS reports a child that only stopped, though only exits were
+            // asked for, and reports it again at once to the next such wait, so
+            // the child is looked at in steps until it no longer runs.
+            waitWhileStopped(pid);
         }
-        // macOS reports a child that only stopped, though only exits were
-        // asked for, and reports it again at once to the next such wait, so
-        // the child is looked at in steps until it no longer runs.
-        waitWhileStopped(pid);
+        const status: u32 = @bitCast(switch (builtin.target.os.tag) {
+            .linux => info.fields.common.second.sigchld.status,
+            else => info.status,
+        });
+        if (info.code == child_exited_code) return .{ .exited = @truncate(status) };
+        return .{ .signaled = status };
     }
-    const status: u32 = @bitCast(switch (builtin.target.os.tag) {
-        .linux => info.fields.common.second.sigchld.status,
-        else => info.status,
-    });
-    if (info.code == child_exited_code) return .{ .exited = @truncate(status) };
-    return .{ .signaled = status };
 }
 
 /// Whether `pid` is a child of this process that the kernel keeps until this
@@ -1921,6 +1934,7 @@ pub fn waitUntilExitedUncollected(pid: std.posix.pid_t) !ChildEnd {
 /// the kernel then collects an exited child itself and frees its pid at once.
 /// It collects nothing.
 pub fn childHeldUntilCollected(pid: std.posix.pid_t) bool {
+    if (comptime builtin.target.os.tag == .windows) return peekChild(pid) != .none;
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
     if (kernelCollectsExitedChildren()) return false;
     return peekChild(pid) != .none;
@@ -1932,10 +1946,13 @@ pub fn childHeldUntilCollected(pid: std.posix.pid_t) bool {
 /// then free at once, and `std.process.Child.wait` and `kill`, which collect
 /// the child, find none.
 pub fn kernelCollectsExitedChildren() bool {
-    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
-    var current: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.CHLD, null, &current);
-    return actionCollectsExitedChildren(current);
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
+        return false;
+    } else {
+        var current: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.CHLD, null, &current);
+        return actionCollectsExitedChildren(current);
+    }
 }
 
 /// Whether, under the SIGCHLD action `action`, the kernel collects an exited
@@ -2004,28 +2021,41 @@ const ChildPeek = enum {
 /// The one waitid call that `childHeldUntilCollected`, `exitedChildIsUncollected`
 /// and `childIsRunning` read, so that they cannot drift apart.
 fn peekChild(pid: std.posix.pid_t) ChildPeek {
-    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return .none;
-    if (pid <= 0) return .none;
-    var info: std.c.siginfo_t = undefined;
-    while (true) {
-        // A child with nothing to report leaves the pid at 0.
-        @memset(std.mem.asBytes(&info), 0);
-        const result = waitid(wait_for_pid, @intCast(pid), &info, wait_exited | wait_leave_waitable | wait_no_hang);
-        switch (std.c.errno(result)) {
-            .SUCCESS => break,
-            .INTR => continue,
-            else => return .none,
-        }
+    if (comptime builtin.target.os.tag == .windows) {
+        const kernel = struct {
+            extern "kernel32" fn WaitForSingleObject(handle: std.os.windows.HANDLE, ms: std.os.windows.DWORD) callconv(.winapi) std.os.windows.DWORD;
+        };
+        return switch (kernel.WaitForSingleObject(pid, 0)) {
+            0 => .exited,
+            258 => .running,
+            else => .none,
+        };
     }
-    const reported = switch (builtin.target.os.tag) {
-        .linux => info.fields.common.first.piduid.pid,
-        else => info.pid,
-    };
-    if (reported == 0) return .running;
-    if (reported != pid) return .none;
-    // macOS also reports a child that only stopped, though only exits were
-    // asked for ("a stopped child still runs and is held, and is no exited one").
-    return if (reportsExit(info.code)) .exited else .running;
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
+        return .none;
+    } else {
+        if (pid <= 0) return .none;
+        var info: std.c.siginfo_t = undefined;
+        while (true) {
+            // A child with nothing to report leaves the pid at 0.
+            @memset(std.mem.asBytes(&info), 0);
+            const result = waitid(wait_for_pid, @intCast(pid), &info, wait_exited | wait_leave_waitable | wait_no_hang);
+            switch (std.c.errno(result)) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => return .none,
+            }
+        }
+        const reported = switch (builtin.target.os.tag) {
+            .linux => info.fields.common.first.piduid.pid,
+            else => info.pid,
+        };
+        if (reported == 0) return .running;
+        if (reported != pid) return .none;
+        // macOS also reports a child that only stopped, though only exits were
+        // asked for ("a stopped child still runs and is held, and is no exited one").
+        return if (reportsExit(info.code)) .exited else .running;
+    }
 }
 
 /// Whether a waitid report's code says the child ended: by exiting, or by
@@ -2276,8 +2306,8 @@ test "a listing finds every child of a process with more children than one read 
     ;
     var child = try std.process.spawn(io, .{ .argv = &.{ "/usr/bin/env", "python3", "-c", script, ready_path }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
     defer child.kill(io);
-    var fds = [_]std.posix.pollfd{.{ .fd = ready, .events = std.posix.POLL.IN, .revents = 0 }};
-    if ((try std.posix.poll(&fds, 30_000)) == 0) return error.TestChildrenNeverStarted;
+    var fds = [_]poll_fd.PollFd{.{ .fd = ready, .events = poll_fd.POLL.IN, .revents = 0 }};
+    if ((try poll_fd.poll(&fds, 30_000)) == 0) return error.TestChildrenNeverStarted;
     var tree = try Tracker.init(alloc);
     defer tree.deinit();
     defer _ = tree.signalAll(.KILL);
@@ -3694,8 +3724,8 @@ test "a real session is empty once its last member is gone" {
 }
 
 fn waitReadable(fd: std.posix.fd_t, timeout_ms: i32) !void {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    if ((try std.posix.poll(&fds, timeout_ms)) == 0) return error.TestTimedOut;
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+    if ((try poll_fd.poll(&fds, timeout_ms)) == 0) return error.TestTimedOut;
 }
 
 fn windowsSnapshotMiss() error{ ProcessNotFound, ProcessTreeUnsupported, OutOfMemory } {

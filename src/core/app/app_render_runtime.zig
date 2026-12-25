@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
@@ -5635,8 +5636,8 @@ test "the transcript's input check leaves a resize wake for the event loop" {
 
     try std.testing.expect(!Runtime(WakeKeepingTestApp).transcriptInputPending(&app));
 
-    var fds = [_]std.posix.pollfd{.{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0));
+    var fds = [_]poll_fd.PollFd{.{ .fd = wake_pipe[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&fds, 0));
 }
 
 const CoordinatorFaultTestApp = struct {

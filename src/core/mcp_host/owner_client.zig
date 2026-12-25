@@ -11,6 +11,7 @@
 //! the runtime, which decodes them on its owner thread and wakes the engine.
 //! When the owner cannot be reached at all, `SharingUnavailable` lets the
 //! runtime run that server in its own engine.
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -264,9 +265,9 @@ pub const Client = struct {
                 debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
                 return .timeout;
             }
-            var fds = [_]std.posix.pollfd{.{
+            var fds = [_]poll_fd.PollFd{.{
                 .fd = pipe.handle,
-                .events = std.posix.POLL.IN,
+                .events = poll_fd.POLL.IN,
                 .revents = 0,
             }};
             // In slices, so a cancel of the connect task is seen between them.
@@ -291,8 +292,8 @@ pub const Client = struct {
                 },
                 .ready => {},
             }
-            if (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
-                if (fds[0].revents & std.posix.POLL.NVAL != 0) {
+            if (fds[0].revents & (poll_fd.POLL.IN | poll_fd.POLL.HUP | poll_fd.POLL.ERR | poll_fd.POLL.NVAL) != 0) {
+                if (fds[0].revents & poll_fd.POLL.NVAL != 0) {
                     close_pipe = false;
                     debug_trace.logf("mcp-owner", "event=owner_ready_eof reason=nval", .{});
                     return .eof;
@@ -343,7 +344,7 @@ pub const Client = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
-            .pgid = 0,
+            .pgid = io_mod.newProcessGroup(),
         }, .mcp_owner) catch |err| {
             debug_trace.logf("mcp-owner", "owner not started err={s}", .{@errorName(err)});
             return null;
@@ -353,7 +354,7 @@ pub const Client = struct {
             if (child.stdout) |out| out.close(c.io);
             return null;
         };
-        debug_trace.logf("mcp-owner", "owner started pid={d}", .{pid});
+        debug_trace.logf("mcp-owner", "owner started pid={d}", .{io_mod.pidNumber(pid)});
         if (child.stdout) |out| {
             // Best effort: the ready pipe is closed right after `waitReadyPipe` returns.
             net_connect.setCloexec(out.handle) catch {};
@@ -389,7 +390,7 @@ pub const Client = struct {
         }
         var client = c;
         c.write_mutex.lockUncancelable(c.io);
-        const sent = client.sendOn(stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+        const sent = client.sendOn(stream, .{ .hello = .{ .pid = @intCast(io_mod.currentProcessId()) } });
         c.write_mutex.unlock(c.io);
         try sent;
         // The welcome names the owner, and its version must match ours.
@@ -604,7 +605,7 @@ pub fn peek(io: std.Io, arena: Allocator, fx_home: []const u8, keys: []const sha
         process_group.releaseConnection(slot);
         stream.close(io);
     }
-    try sendMessage(io, arena, stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+    try sendMessage(io, arena, stream, .{ .hello = .{ .pid = @intCast(io_mod.currentProcessId()) } });
     switch (try readOwnerFrame(io, arena, stream, deadline)) {
         .welcome => {},
         else => return error.SharingUnavailable,
@@ -698,7 +699,7 @@ fn waitReadable(io: std.Io, stream: std.Io.net.Stream, deadline: i64) (Error || 
         try io.checkCancel();
         const left = deadline - nowMs(io);
         if (left <= 0) return error.SharingUnavailable;
-        var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        var fds = [_]poll_fd.PollFd{.{ .fd = stream.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
         const outcome = poll_once.pollOnce(&fds, @min(left, cancel_check_ms)) catch return error.SharingUnavailable;
         if (outcome == .ready) return;
     }
@@ -742,7 +743,7 @@ fn removeTestDir(path: []const u8) void {
 fn shortHome(alloc: Allocator, tag: []const u8) ![]u8 {
     const path = try alloc.print("/tmp/fx-owner-{s}-{d}", .{ tag, std.c.getpid() });
     removeTestDir(path);
-    try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, path, io_mod.permissionsFromMode(0o700));
     return path;
 }
 
@@ -992,7 +993,7 @@ test "a welcome from another wire version is sharing unavailable" {
     }
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
-    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run, io_mod.permissionsFromMode(0o700));
     const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     const thread = try std.Thread.spawn(.{}, staleWelcome, .{ testing.io, path });
@@ -1015,7 +1016,7 @@ test "a session that stops taking frames caps its queue and stops sharing" {
     }
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
-    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run, io_mod.permissionsFromMode(0o700));
     const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     // Two frames, each over half the cap: the second one trips it.
@@ -1056,7 +1057,7 @@ test "a peer that never welcomes the client makes it give up by its deadline" {
     }
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
-    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run, io_mod.permissionsFromMode(0o700));
     const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     const peer = try std.Thread.spawn(.{}, silentPeer, .{ testing.io, path });
@@ -1101,7 +1102,7 @@ test "an owner the session starts is reaped once it exits, so none stays a zombi
     }
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
-    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run, io_mod.permissionsFromMode(0o700));
 
     var woken: u8 = 0;
     const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
@@ -1233,7 +1234,7 @@ test "closing a client whose connect task waits for a welcome that never comes r
     }
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
-    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run, io_mod.permissionsFromMode(0o700));
     const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     var peer: MutePeer = .{};
@@ -1313,7 +1314,7 @@ const StallingPeer = struct {
         while (true) {
             const left_ms = until_ms - io_mod.milliTimestamp();
             if (left_ms <= 0) return;
-            var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            var fds = [_]poll_fd.PollFd{.{ .fd = stream.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
             const outcome = poll_once.pollOnce(&fds, left_ms) catch return;
             if (outcome != .ready) continue;
             if (std.c.read(stream.socket.handle, &sink, sink.len) <= 0) return;
@@ -1330,7 +1331,7 @@ fn homeWithRunDir(alloc: Allocator, tag: []const u8) ![]u8 {
     }
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
-    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run, io_mod.permissionsFromMode(0o700));
     return home;
 }
 
@@ -1442,7 +1443,7 @@ fn deafPeer(io: std.Io, path: []const u8, listening: *std.Io.Event) void {
     while (true) {
         const left_ms = until_ms - io_mod.milliTimestamp();
         if (left_ms <= 0) return;
-        var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = 0, .revents = 0 }};
+        var fds = [_]poll_fd.PollFd{.{ .fd = stream.socket.handle, .events = 0, .revents = 0 }};
         const outcome = poll_once.pollOnce(&fds, left_ms) catch return;
         if (outcome == .ready) return;
     }
@@ -1560,7 +1561,7 @@ test "a connection whose reader cannot start closes under the lock, and a send o
     }
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
-    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run, io_mod.permissionsFromMode(0o700));
     const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     var listening: std.Io.Event = .unset;
@@ -1636,7 +1637,7 @@ test "a spawned owner connects right after signaling ready with no retry sleep" 
     }
     const run_dir = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run_dir);
-    try std.Io.Dir.cwd().createDir(testing.io, run_dir, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run_dir, io_mod.permissionsFromMode(0o700));
     const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
@@ -1761,7 +1762,7 @@ test "an owner that exits with LockBusy gives EOF and does not wait for the dead
     }
     const run_dir = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run_dir);
-    try std.Io.Dir.cwd().createDir(testing.io, run_dir, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run_dir, io_mod.permissionsFromMode(0o700));
     const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
@@ -1908,7 +1909,7 @@ test "a round without a fresh spawn probes with growing backoff capped at the de
     }
     const run_dir = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run_dir);
-    try std.Io.Dir.cwd().createDir(testing.io, run_dir, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run_dir, io_mod.permissionsFromMode(0o700));
 
     const Harness = struct {
         var fake_now_ms: i64 = 10_000;
@@ -2018,7 +2019,7 @@ test "ensureReady returns SharingUnavailable and traces owner_ready_dropped when
     }
     const run_dir = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run_dir);
-    try std.Io.Dir.cwd().createDir(testing.io, run_dir, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run_dir, io_mod.permissionsFromMode(0o700));
     const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
     defer alloc.free(trace_path);
     debug_trace.resetForTest();

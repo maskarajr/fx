@@ -12971,7 +12971,7 @@ fn sandboxTestHome(arena: Allocator, dir: std.Io.Dir, provider_ready: bool) ![]c
         try dir.writeFile(io_mod.getIo(), .{
             .sub_path = "fxhome/fake-cli",
             .data = "#!/bin/sh\n",
-            .flags = .{ .permissions = .fromMode(0o700) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o700) },
         });
     }
     return io_mod.dirRealpathAlloc(arena, dir, "fxhome");

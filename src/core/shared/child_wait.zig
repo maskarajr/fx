@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Waits without a bound until `pid` is reaped, and asks again while the
 /// wait is interrupted. Only for a child that is sure to end, such as one
@@ -14,15 +15,24 @@ fn reapBlockingWith(pid: std.posix.pid_t, waiter: anytype) void {
     while (true) {
         var status: c_int = undefined;
         const reply = waiter.waitpid(pid, &status);
-        if (reply.waited == -1 and reply.err == .INTR) continue;
-        return;
+        if (comptime builtin.target.os.tag == .windows) {
+            if (reply.running) continue;
+            return;
+        } else {
+            if (reply.waited == -1 and reply.err == .INTR) continue;
+            return;
+        }
     }
 }
 
 const BlockingWaitpid = struct {
     fn waitpid(_: *BlockingWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
-        const waited = std.c.waitpid(pid, status, 0);
-        return .{ .waited = waited, .err = std.posix.errno(waited) };
+        if (comptime builtin.target.os.tag == .windows) {
+            return waitWindows(pid, status, false);
+        } else {
+            const waited = std.c.waitpid(pid, status, 0);
+            return .{ .waited = waited, .err = std.posix.errno(waited) };
+        }
     }
 };
 
@@ -37,19 +47,51 @@ fn classifyWaitpid(pid: std.posix.pid_t, waited: std.posix.pid_t, err: std.posix
     return .failed;
 }
 
+fn classifyWaitResult(pid: std.posix.pid_t, reply: WaitpidResult) WaitStep {
+    if (comptime builtin.target.os.tag == .windows) {
+        if (reply.running) return .still_running;
+        if (reply.err != .SUCCESS) return .failed;
+        return .exited;
+    } else {
+        return classifyWaitpid(pid, reply.waited, reply.err);
+    }
+}
+
 /// One waitpid call and the errno it set. `err` is read right after the call.
 pub const WaitpidResult = struct {
     waited: std.posix.pid_t,
     err: std.posix.E,
+    /// Windows cannot return 0 as a pid handle, so a poll that finds the
+    /// process still running sets this instead.
+    running: bool = false,
 };
 
 /// The waiter that makes the real non-blocking waitpid call.
 pub const SystemWaitpid = struct {
     pub fn waitpid(_: *SystemWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
-        const waited = std.c.waitpid(pid, status, std.c.W.NOHANG);
-        return .{ .waited = waited, .err = std.posix.errno(waited) };
+        if (comptime builtin.target.os.tag == .windows) {
+            return waitWindows(pid, status, true);
+        } else {
+            const waited = std.c.waitpid(pid, status, std.c.W.NOHANG);
+            return .{ .waited = waited, .err = std.posix.errno(waited) };
+        }
     }
 };
+
+fn waitWindows(pid: std.posix.pid_t, status: *c_int, hang: bool) WaitpidResult {
+    const kernel = struct {
+        extern "kernel32" fn WaitForSingleObject(handle: std.os.windows.HANDLE, ms: std.os.windows.DWORD) callconv(.winapi) std.os.windows.DWORD;
+        extern "kernel32" fn GetExitCodeProcess(handle: std.os.windows.HANDLE, code: *std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL;
+    };
+    const timeout: std.os.windows.DWORD = if (hang) 0 else 0xffffffff;
+    const waited = kernel.WaitForSingleObject(pid, timeout);
+    if (hang and waited == 258) return .{ .waited = pid, .err = .SUCCESS, .running = true };
+    if (waited != 0) return .{ .waited = pid, .err = .CHILD };
+    var code: std.os.windows.DWORD = 0;
+    if (@backingInt(kernel.GetExitCodeProcess(pid, &code)) == 0) return .{ .waited = pid, .err = .CHILD };
+    status.* = @intCast(code);
+    return .{ .waited = pid, .err = .SUCCESS };
+}
 
 /// Reaps `child` without blocking when it has exited, and clears its id then.
 /// Null while it runs. Only `process_group.reapIfExited` calls it, once the
@@ -68,7 +110,7 @@ pub const PollResult = enum { still_running, exited, failed };
 pub fn pollExit(pid: std.posix.pid_t, status: *c_int, waiter: anytype) PollResult {
     while (true) {
         const reply = waiter.waitpid(pid, status);
-        switch (classifyWaitpid(pid, reply.waited, reply.err)) {
+        switch (classifyWaitResult(pid, reply)) {
             .retry => continue,
             .still_running => return .still_running,
             .exited => return .exited,
@@ -91,15 +133,19 @@ fn reapExitedWith(child: *std.process.Child, waiter: anytype) !?std.process.Chil
 }
 
 fn termFromStatus(status: c_int) std.process.Child.Term {
-    const raw_status: u32 = @bitCast(status);
-    return if (std.c.W.IFEXITED(raw_status))
-        .{ .exited = std.c.W.EXITSTATUS(raw_status) }
-    else if (std.c.W.IFSIGNALED(raw_status))
-        .{ .signal = std.c.W.TERMSIG(raw_status) }
-    else if (std.c.W.IFSTOPPED(raw_status))
-        .{ .stopped = std.c.W.STOPSIG(raw_status) }
-    else
-        .{ .unknown = raw_status };
+    if (comptime builtin.target.os.tag == .windows) {
+        return .{ .exited = @truncate(@as(u32, @bitCast(status))) };
+    } else {
+        const raw_status: u32 = @bitCast(status);
+        return if (std.c.W.IFEXITED(raw_status))
+            .{ .exited = std.c.W.EXITSTATUS(raw_status) }
+        else if (std.c.W.IFSIGNALED(raw_status))
+            .{ .signal = std.c.W.TERMSIG(raw_status) }
+        else if (std.c.W.IFSTOPPED(raw_status))
+            .{ .stopped = std.c.W.STOPSIG(raw_status) }
+        else
+            .{ .unknown = raw_status };
+    }
 }
 
 test "a waitpid poll classifies an interrupted waitpid as a retry" {

@@ -5034,7 +5034,7 @@ const SignInSwitchApp = struct {
         try home.tmp.dir.writeFile(io_mod.getIo(), .{
             .sub_path = ".fx/chatgpt-auth.json",
             .data = "{\"version\":1,\"access_token\":\"codex-token\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000,\"account_id\":\"acct_1\"}",
-            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         });
     }
 };
@@ -8358,7 +8358,7 @@ test "gemini API key save switches to Google and persists preference despite dam
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/google-auth.json",
         .data = "not-valid-google-session",
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
 
     const GeminiSwitchApp = struct {
@@ -8641,7 +8641,7 @@ fn openConfiguredSwitchAppWith(
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/settings.json",
         .data = settings,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     var app = ConfiguredSwitchApp{
         .alloc = alloc,
@@ -9122,7 +9122,7 @@ test "a configured switch after the connection's base_url changed on disk names 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/settings.json",
         .data = configured_switch_settings_local_moved,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
 
@@ -9149,7 +9149,7 @@ test "a configured switch after the connection was removed from settings names t
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/settings.json",
         .data = configured_switch_settings_local_removed,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
 

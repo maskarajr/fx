@@ -1553,7 +1553,7 @@ fn writeAuthState(r: *Records, app: anytype) !void {
 /// unavailable, the object with a `status` that `/trace` gives a section it
 /// cannot read.
 fn writeProcess(r: *Records, how: Fill) !void {
-    const pid = std.c.getpid();
+    const pid = io_mod.currentProcessId();
     try r.beginValue();
     try r.number("pid", pid);
     if (countOpenFileDescriptors()) |fd_count| try r.number("open_fds", fd_count);
@@ -1635,7 +1635,7 @@ fn countOpenFileDescriptors() ?usize {
 /// waits for it at most this long.
 const ps_budget_ms: u32 = 2_000;
 
-fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
+fn processMemorySnapshot(alloc: std.mem.Allocator, pid: i64) ![]u8 {
     const pid_text = try alloc.print("{d}", .{pid});
     defer alloc.free(pid_text);
     const result = try process_group.runChild(alloc, io_mod.getIo(), .{
@@ -4310,7 +4310,7 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
 fn traceFilePermissions() std.Io.File.Permissions {
     return switch (builtin.target.os.tag) {
         .windows => .default_file,
-        else => std.Io.File.Permissions.fromMode(0o600),
+        else => io_mod.permissionsFromMode(0o600),
     };
 }
 
@@ -6840,7 +6840,7 @@ test "a trace has its final name only once it is whole and published, and a priv
     const stat = try file.stat(std.testing.io);
     try std.testing.expectEqual(@as(u64, 27), stat.size);
     if (builtin.target.os.tag != .windows) {
-        try std.testing.expectEqual(@as(std.posix.mode_t, 0), stat.permissions.toMode() & 0o077);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0), io_mod.permissionsMode(stat.permissions) & 0o077);
     }
 }
 
@@ -10179,7 +10179,7 @@ test "a trace that cannot use the temp folder goes to fx's traces folder, and na
 fn expectPrivateFolder(path: []const u8) !void {
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false });
     try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
-    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(io_mod.permissionsMode(stat.permissions) & 0o777)));
 }
 
 test "the trace fallback creates a missing fx folder privately and never writes through a linked one" {

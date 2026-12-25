@@ -435,7 +435,7 @@ fn fuzzSnapshot(context: SnapshotFuzz, smith: *std.testing.Smith) anyerror!void 
         }
     }
     std.crypto.hash.sha2.Sha256.hash(saved[payload_at..], saved[digest_at..payload_at][0..std.crypto.hash.sha2.Sha256.digest_length], .{});
-    try std.Io.Dir.cwd().writeFile(io_mod.getIo(), .{ .sub_path = path, .data = saved, .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.Io.Dir.cwd().writeFile(io_mod.getIo(), .{ .sub_path = path, .data = saved, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     var garbled = (try indexer.loadSnapshot(alloc, path, &roots)) orelse return;
     defer garbled.deinit();
     for (garbled.trees) |*loaded_tree| try expectConfiguredNote(arena, loaded_tree);

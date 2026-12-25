@@ -14,6 +14,7 @@
 //! direct and is never sent in plain text. Zig tracks the std defects in
 //! https://codeberg.org/ziglang/zig/issues/35294.
 
+const poll_fd = @import("poll_fd.zig");
 const std = @import("std");
 const fmt_rt = @import("fmt_rt.zig");
 const url_authority = @import("url_authority.zig");
@@ -546,7 +547,7 @@ const ByteWait = struct {
             const waited_ms = w.started.untilNow(w.io).raw.toMilliseconds();
             if (waited_ms >= timeout_ms) return error.ReplyTimedOut;
             const slice_ms = @min(net_connect.cancel_check_ms, timeout_ms - waited_ms);
-            var fds = [_]std.posix.pollfd{.{ .fd = w.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            var fds = [_]poll_fd.PollFd{.{ .fd = w.fd, .events = poll_fd.POLL.IN, .revents = 0 }};
             // A hang-up or error also wakes poll; the read after it fails.
             // `pollOnce` hands a signal back, so a storm of them cannot hold
             // this wait past its deadline (RULES.md R2.3).
@@ -1017,7 +1018,7 @@ test "once a close saved, a request holds before it connects, and connects only 
         std.Thread.yield() catch {};
     }
     // No connection waits at the server while the request holds.
-    var fds = [_]std.posix.pollfd{.{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    var fds = [_]poll_fd.PollFd{.{ .fd = server.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
     const while_held = try poll_once.pollOnce(&fds, 100);
     const opened_while_held = opener.opened.load(.seq_cst);
     close_latch.resetForTest();

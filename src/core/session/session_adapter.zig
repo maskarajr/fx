@@ -24778,8 +24778,8 @@ test "a turn the store cannot start keeps its prompt images inline and does not 
     try std.Io.Dir.cwd().createDirPath(io, t.store.manager.root_path);
     var root = try std.Io.Dir.openDirAbsolute(io, t.store.manager.root_path, .{ .iterate = true });
     defer root.close(io);
-    try root.setPermissions(io, .fromMode(0o500));
-    defer root.setPermissions(io, .fromMode(0o700)) catch {};
+    try root.setPermissions(io, io_mod.permissionsFromMode(0o500));
+    defer root.setPermissions(io, io_mod.permissionsFromMode(0o700)) catch {};
     if (writesWhateverTheMode(root)) return error.SkipZigTest;
     try s.savePromptImages(arena.allocator(), &images);
     try testing.expectEqual(@as(?[]u8, null), images[0].blob_path);
@@ -24955,12 +24955,12 @@ const V1Home = struct {
         for (ids) |id| {
             var dir = try v1.t.tmp.dir.openDir(io, try v1.sessionPath(id, ""), .{ .iterate = true });
             defer dir.close(io);
-            try dir.setPermissions(io, .fromMode(0o755));
+            try dir.setPermissions(io, io_mod.permissionsFromMode(0o755));
             var walker = try dir.walk(a);
             defer walker.deinit();
             while (try walker.next(io)) |entry| switch (entry.kind) {
-                .directory => try dir.setFilePermissions(io, entry.path, .fromMode(0o755), .{}),
-                .file => try dir.setFilePermissions(io, entry.path, .fromMode(0o644), .{}),
+                .directory => try dir.setFilePermissions(io, entry.path, io_mod.permissionsFromMode(0o755), .{}),
+                .file => try dir.setFilePermissions(io, entry.path, io_mod.permissionsFromMode(0o644), .{}),
                 else => {},
             };
         }
@@ -25241,7 +25241,7 @@ test "a v1 session's hosted terminal folders an old fx left readable by others c
         defer alloc.free(path);
         var dir = try t.tmp.dir.openDir(io, path, .{ .iterate = true });
         defer dir.close(io);
-        try dir.setPermissions(io, .fromMode(0o755));
+        try dir.setPermissions(io, io_mod.permissionsFromMode(0o755));
     }
 
     const s = try openConverted(&t, id);
@@ -25525,7 +25525,7 @@ test "recover on a v1 session an old fx left readable by others answers that non
     try testing.expectEqualStrings(damaged, after);
     // The lock file keeps the mode it had.
     const lock = try t.tmp.dir.statFile(io_mod.getIo(), try v1.sessionPath(torn, "session.lock"), .{ .follow_symlinks = false });
-    try testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(lock.permissions.toMode() & 0o777)));
+    try testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(io_mod.permissionsMode(lock.permissions) & 0o777)));
 
     const s = try openConverted(&t, family[0]);
     s.close();
@@ -25542,7 +25542,7 @@ test "recover on a v1 session whose lock file others can write says its storage 
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const id = (try v1.fixture("plain", 1))[0];
-    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, "session.lock"), .fromMode(0o666), .{});
+    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, "session.lock"), io_mod.permissionsFromMode(0o666), .{});
     const err = if (recover(&t.store, alloc, id)) |recovered| {
         var value = recovered;
         value.deinit(alloc);
@@ -25559,7 +25559,7 @@ test "a v1 family whose subagent folder others can write: recover refuses it as 
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const family = try v1.fixture("family", 3);
-    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(family[0], "subagent"), .fromMode(0o777), .{});
+    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(family[0], "subagent"), io_mod.permissionsFromMode(0o777), .{});
     const err = if (recover(&t.store, alloc, family[0])) |recovered| {
         var value = recovered;
         value.deinit(alloc);
@@ -25711,7 +25711,7 @@ test "doctor --fix told to halt removes no side folder after the halt, and one t
     defer t.deinit();
     const io = io_mod.getIo();
     for ([_][]const u8{ ".fx", ".fx/" ++ terminal_dir_name, ".fx/" ++ files_dir_name }) |dir| {
-        t.tmp.dir.createDir(io, dir, .fromMode(0o700)) catch |err| switch (err) {
+        t.tmp.dir.createDir(io, dir, io_mod.permissionsFromMode(0o700)) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
@@ -25719,7 +25719,7 @@ test "doctor --fix told to halt removes no side folder after the halt, and one t
     // One orphan in each root; the sweep reads the terminal root first.
     const terminal_orphan = ".fx/" ++ terminal_dir_name ++ "/OldOrphan0001";
     const files_orphan = ".fx/" ++ files_dir_name ++ "/OldOrphan0002";
-    for ([_][]const u8{ terminal_orphan, files_orphan }) |dir| try t.tmp.dir.createDir(io, dir, .fromMode(0o700));
+    for ([_][]const u8{ terminal_orphan, files_orphan }) |dir| try t.tmp.dir.createDir(io, dir, io_mod.permissionsFromMode(0o700));
     // Two days on, both are old enough to remove.
     const later_ms = io_mod.milliTimestamp() + 2 * std.time.ms_per_day;
     const Always = struct {
@@ -25760,7 +25760,7 @@ test "doctor takes a side folder's far time without a panic: one far past is old
     defer home.deinit(alloc, io);
     const far_past = ".fx/" ++ files_dir_name ++ "/FarPast00001";
     const far_future = ".fx/" ++ files_dir_name ++ "/FarFuture001";
-    for ([_][]const u8{ ".fx", ".fx/" ++ files_dir_name, far_past, far_future }) |dir| try home.dir.createDir(io, dir, .fromMode(0o700));
+    for ([_][]const u8{ ".fx", ".fx/" ++ files_dir_name, far_past, far_future }) |dir| try home.dir.createDir(io, dir, io_mod.permissionsFromMode(0o700));
     try home.setTimes(io, far_past, testing_tmpfs.far_past_ns);
     try home.setTimes(io, far_future, testing_tmpfs.far_future_ns);
     var store = try Store.open(alloc, home.path);
@@ -26694,7 +26694,7 @@ test "a v1 session whose folder others can write is refused as unsafe by show, r
     const ids = try v1.fixture("side", 1);
     const id = ids[0];
     for ([_]std.posix.mode_t{ 0o757, 0o775 }) |mode| {
-        try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, ""), .fromMode(mode), .{});
+        try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, ""), io_mod.permissionsFromMode(mode), .{});
         if (readSession(&t.store, alloc, id)) |shown| {
             var value = shown;
             value.deinit(alloc);
@@ -26711,7 +26711,7 @@ test "a v1 session whose folder others can write is refused as unsafe by show, r
         try testing.expectError(error.NotFound, t.store.manager.peek(alloc, id));
     }
     // Readable by others only, it shows and converts (D61).
-    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, ""), .fromMode(0o755), .{});
+    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, ""), io_mod.permissionsFromMode(0o755), .{});
     var shown = try readSession(&t.store, alloc, id);
     shown.deinit(alloc);
     const s = try openConverted(&t, id);
@@ -26743,7 +26743,7 @@ test "a v1 family whose subagent folder others can write is refused with the sub
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const family = try v1.fixture("family", 3);
-    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(family[1], ""), .fromMode(0o757), .{});
+    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(family[1], ""), io_mod.permissionsFromMode(0o757), .{});
     if (recover(&t.store, alloc, family[0])) |recovered| {
         var value = recovered;
         value.deinit(alloc);
@@ -26770,7 +26770,7 @@ test "a v1 family whose root's subagent folder others can write is refused, nami
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const family = try v1.fixture("family", 3);
-    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(family[0], "subagent"), .fromMode(0o777), .{});
+    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(family[0], "subagent"), io_mod.permissionsFromMode(0o777), .{});
     if (readSession(&t.store, alloc, family[0])) |shown| {
         var value = shown;
         value.deinit(alloc);
@@ -26795,7 +26795,7 @@ test "a v1 family whose children.json others can write is refused before it chan
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const family = try v1.fixture("family", 3);
-    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(family[0], "subagent/children.json"), .fromMode(0o646), .{});
+    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(family[0], "subagent/children.json"), io_mod.permissionsFromMode(0o646), .{});
     if (readSession(&t.store, alloc, family[0])) |shown| {
         var value = shown;
         value.deinit(alloc);
@@ -26824,8 +26824,8 @@ test "a writable v1 entry's name reaches the reason terminal-safe, and a name to
     var folder = try t.tmp.dir.openDir(io, try v1.sessionPath(id, ""), .{ .iterate = true });
     defer folder.close(io);
     const hostile = "x\x1b]0;PWNED\x07\x1b[31mred";
-    folder.writeFile(io, .{ .sub_path = hostile, .data = "", .flags = .{ .permissions = .fromMode(0o666) } }) catch return error.SkipZigTest;
-    try folder.setFilePermissions(io, hostile, .fromMode(0o666), .{});
+    folder.writeFile(io, .{ .sub_path = hostile, .data = "", .flags = .{ .permissions = io_mod.permissionsFromMode(0o666) } }) catch return error.SkipZigTest;
+    try folder.setFilePermissions(io, hostile, io_mod.permissionsFromMode(0o666), .{});
     try testing.expectError(error.InvalidSessionFormat, openConverted(&t, id));
     const text = t.store.problem.text();
     try testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
@@ -26839,7 +26839,7 @@ test "a writable v1 entry's name reaches the reason terminal-safe, and a name to
     // reason would not fit whole.
     const long: [255]u8 = @splat(0x01);
     folder.writeFile(io, .{ .sub_path = &long, .data = "" }) catch return error.SkipZigTest;
-    try folder.setFilePermissions(io, &long, .fromMode(0o666), .{});
+    try folder.setFilePermissions(io, &long, io_mod.permissionsFromMode(0o666), .{});
     try testing.expectError(error.InvalidSessionFormat, openConverted(&t, id));
     try testing.expectEqualStrings(try std.mem.print(&buffer, "others can write something in its folder, so its files may not be the ones fx saved; make it private with `chmod -R go-w ~/.fx/sessions/{s}`", .{id}), t.store.problem.text());
 }
@@ -26852,7 +26852,7 @@ test "a v1 session whose events file others can write is refused like a writable
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const id = (try v1.fixture("side", 1))[0];
-    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, "events.jsonl"), .fromMode(0o646), .{});
+    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, "events.jsonl"), io_mod.permissionsFromMode(0o646), .{});
     if (readSession(&t.store, alloc, id)) |shown| {
         var value = shown;
         value.deinit(alloc);
@@ -26881,7 +26881,7 @@ test "a converted session whose v1 folder comes back writable by others is kept,
     try testing.expect(!V1Home.exists(&t, id));
     // The v1 copy is back, and others can write it.
     _ = try v1.fixture("side", 1);
-    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, ""), .fromMode(0o757), .{});
+    try t.tmp.dir.setFilePermissions(io_mod.getIo(), try v1.sessionPath(id, ""), io_mod.permissionsFromMode(0o757), .{});
     for (0..2) |_| {
         var report = try convertAll(&t.store, alloc);
         defer report.deinit(alloc);
@@ -26906,7 +26906,7 @@ test "a v1 profile an old release left readable by others converts (D61)" {
     for ([_][]const u8{ ".fx", ".fx/sessions", try v1.sessionPath(v1_open_id, "") }) |path| {
         var dir = try t.tmp.dir.openDir(io, path, .{ .iterate = true });
         defer dir.close(io);
-        try dir.setPermissions(io, .fromMode(0o755));
+        try dir.setPermissions(io, io_mod.permissionsFromMode(0o755));
     }
     const s = try openConverted(&t, v1_open_id);
     defer s.close();
@@ -27550,8 +27550,8 @@ test "a new session never takes an id v1's folder could not be checked for (D61)
     try t.tmp.dir.createDirPath(io, ".fx/sessions");
     var sessions = try t.tmp.dir.openDir(io, ".fx/sessions", .{ .iterate = true });
     defer sessions.close(io);
-    try sessions.setPermissions(io, .fromMode(0o000));
-    defer sessions.setPermissions(io, .fromMode(0o700)) catch {};
+    try sessions.setPermissions(io, io_mod.permissionsFromMode(0o000));
+    defer sessions.setPermissions(io, io_mod.permissionsFromMode(0o700)) catch {};
     if (writesWhateverTheMode(sessions)) return error.SkipZigTest;
     var model = "m".*;
     try testing.expectError(error.SessionStoreUnavailable, Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model)));
@@ -28303,7 +28303,7 @@ test "forkSession copies side folders, never a link, and reports when one is ski
         defer root.close();
         var owner = try io_mod.openOrCreateVerifiedPrivateDir(&root, id);
         defer owner.close();
-        try owner.dir.writeFile(io, .{ .sub_path = "top.txt", .data = "top", .flags = .{ .permissions = .fromMode(0o600) } });
+        try owner.dir.writeFile(io, .{ .sub_path = "top.txt", .data = "top", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
         try owner.dir.symLink(io, "/etc/hosts", "link", .{});
     }
 
