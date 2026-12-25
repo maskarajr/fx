@@ -15,6 +15,13 @@ const signal_storm = @import("testing_signal_storm.zig");
 
 pub const Outcome = enum { ready, timed_out, interrupted };
 
+/// Poll descriptor, flags, and wait. Re-exported so a module that may import
+/// this file does not also import `poll_fd.zig`.
+pub const PollFd = poll_fd.PollFd;
+pub const POLL = poll_fd.POLL;
+pub const PollError = poll_fd.PollError;
+pub const poll = poll_fd.poll;
+
 /// Android x86_64 supports ppoll, not the older poll syscall that musl
 /// otherwise uses. Keep the raw result so connect can record the exact errno.
 fn pollRawPosix(fds: [*]poll_fd.PollFd, count: posix.nfds_t, timeout_ms: i32) @TypeOf(posix.system.poll(fds, count, timeout_ms)) {

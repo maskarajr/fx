@@ -1,7 +1,7 @@
 //! Test-only executable for driving the flight recorder across SIGKILL and
 //! full-disk tests (`tests/tla/drivers/flight_recorder/`). Not part of `fx`.
 
-const io_mod = @import("../shared/io.zig");
+const permissions = @import("permissions.zig");
 const std = @import("std");
 const testing = std.testing;
 const fr = @import("flight_recorder.zig");
@@ -149,7 +149,7 @@ pub const ProgressMap = struct {
             .read = true,
             .truncate = true,
             .exclusive = false,
-            .permissions = io_mod.permissionsFromMode(0o600),
+            .permissions = permissions.fromMode(0o600),
         });
         errdefer file.close(io);
         try file.setLength(io, byte_len);
@@ -188,8 +188,8 @@ pub fn openPrivateDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     errdefer dir.close(io);
     const st = try dir.stat(io);
-    if (io_mod.permissionsMode(st.permissions) & 0o777 != 0o700) {
-        try dir.setPermissions(io, io_mod.permissionsFromMode(0o700));
+    if (permissions.toMode(st.permissions) & 0o777 != 0o700) {
+        try dir.setPermissions(io, permissions.fromMode(0o700));
     }
     return dir;
 }

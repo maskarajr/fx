@@ -21,7 +21,6 @@
 //! effects and reports their results as events, under one mutex, so the
 //! core has one writer. `tests/tla/mcp_call/` checks the core against its
 //! model.
-const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -907,11 +906,11 @@ fn acceptLoop(comptime handle: fn (std.Io.net.Stream, posix.fd_t) void) void {
         bridge.changed.broadcast(io);
         bridge.mutex.unlock(io);
         if (bridge.stop.load(.acquire)) return;
-        var fds = [_]poll_fd.PollFd{
-            .{ .fd = listener.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 },
-            .{ .fd = wake_read, .events = poll_fd.POLL.IN, .revents = 0 },
+        var fds = [_]poll_once.PollFd{
+            .{ .fd = listener.socket.handle, .events = poll_once.POLL.IN, .revents = 0 },
+            .{ .fd = wake_read, .events = poll_once.POLL.IN, .revents = 0 },
         };
-        const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
+        const ready = poll_once.poll(&fds, wake_safety_poll_ms) catch |err| {
             debug_trace.logf("mcp-call", "bridge accept loop ended err={s}", .{@errorName(err)});
             return;
         };
@@ -962,9 +961,9 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) 
         bridge.request_polls += 1;
         bridge.changed.broadcast(io);
         bridge.mutex.unlock(io);
-        var fds = [_]poll_fd.PollFd{
-            .{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 },
-            .{ .fd = wake_read, .events = poll_fd.POLL.IN, .revents = 0 },
+        var fds = [_]poll_once.PollFd{
+            .{ .fd = fd, .events = poll_once.POLL.IN, .revents = 0 },
+            .{ .fd = wake_read, .events = poll_once.POLL.IN, .revents = 0 },
         };
         const outcome = poll_once.pollOnce(&fds, @min(remaining, wake_safety_poll_ms)) catch return error.ReadFailed;
         if (outcome == .interrupted) continue;
@@ -1056,7 +1055,7 @@ fn sendAll(fd: posix.socket_t, bytes: []const u8, stall_ms: u32) bool {
             debug_trace.logf("mcp-call", "reply write stalled for {d} ms after {d} of {d} bytes; the client stopped reading", .{ stall_ms, sent, bytes.len });
             return false;
         }
-        var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
+        var fds = [_]poll_once.PollFd{.{ .fd = fd, .events = poll_once.POLL.OUT, .revents = 0 }};
         _ = poll_once.pollOnce(&fds, @min(left, wake_safety_poll_ms)) catch |err| {
             debug_trace.logf("mcp-call", "reply write ended: poll failed err={s}", .{@errorName(err)});
             return false;
@@ -1114,8 +1113,8 @@ const Peek = union(enum) {
 
 /// Peeks at client socket `fd`, given the events a poll reported on it.
 fn peekClient(fd: posix.socket_t, revents: i16) Peek {
-    if ((revents & (poll_fd.POLL.HUP | poll_fd.POLL.ERR | poll_fd.POLL.NVAL)) != 0) return .gone;
-    if ((revents & poll_fd.POLL.IN) == 0) return .quiet;
+    if ((revents & (poll_once.POLL.HUP | poll_once.POLL.ERR | poll_once.POLL.NVAL)) != 0) return .gone;
+    if ((revents & poll_once.POLL.IN) == 0) return .quiet;
     var probe: [1]u8 = undefined;
     const rc = std.c.recv(fd, &probe, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT);
     if (rc == 0) return .gone;
@@ -1139,11 +1138,11 @@ const Watch = struct {
     fn run(self: *Watch) void {
         const io = io_mod.getIo();
         while (!self.done.load(.acquire)) {
-            var fds = [_]poll_fd.PollFd{
-                .{ .fd = self.fd, .events = poll_fd.POLL.IN, .revents = 0 },
-                .{ .fd = self.wake[0], .events = poll_fd.POLL.IN, .revents = 0 },
+            var fds = [_]poll_once.PollFd{
+                .{ .fd = self.fd, .events = poll_once.POLL.IN, .revents = 0 },
+                .{ .fd = self.wake[0], .events = poll_once.POLL.IN, .revents = 0 },
             };
-            const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
+            const ready = poll_once.poll(&fds, wake_safety_poll_ms) catch |err| {
                 debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
                 return;
             };
@@ -1165,8 +1164,8 @@ const Watch = struct {
                     else => debug_trace.logf("mcp-call", "request={d} client sent bytes after its request line; the watch leaves them unread", .{@backingInt(self.id)}),
                 }
             }
-            var wake_only = [_]poll_fd.PollFd{.{ .fd = self.wake[0], .events = poll_fd.POLL.IN, .revents = 0 }};
-            _ = posix.poll(&wake_only, poll_ms) catch |err| {
+            var wake_only = [_]poll_once.PollFd{.{ .fd = self.wake[0], .events = poll_once.POLL.IN, .revents = 0 }};
+            _ = poll_once.poll(&wake_only, poll_ms) catch |err| {
                 debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
                 return;
             };
