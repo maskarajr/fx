@@ -1,3 +1,4 @@
+const poll_fd = @import("../core/shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
@@ -35,8 +36,7 @@ const Metrics = types.Metrics;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
 fn standardOutputFd() std.posix.fd_t {
-    if (comptime builtin.target.os.tag == .windows) return @ptrFromInt(1);
-    return std.posix.STDOUT_FILENO;
+    return io_mod.stdoutFd();
 }
 
 const restore_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[?7h\n";
@@ -101,7 +101,7 @@ const giveback = struct {
     var stop_waiting = std.atomic.Value(bool).init(false);
     /// The write end of the presentation's wake pipe, which ends a wait for
     /// a busy terminal; -1 while no presentation owns stdout.
-    var wake_fd = std.atomic.Value(std.posix.fd_t).init(-1);
+    var wake_fd = std.atomic.Value(std.posix.fd_t).init(io_mod.invalidFd());
     /// While the probe's late answers are owed (`late_answers.zig`), fx ask
     /// holds the quiet mode, and a resume takes it again. Once a probe left
     /// answers owed, `own_mode_saved` stays set: a close signal and a suspend
@@ -116,7 +116,7 @@ const giveback = struct {
     /// The terminal on which the approval prompt turned bracketed paste mode
     /// on while it waits for its line (`beginPasteMode`), or -1. A close
     /// signal and a suspend turn it off, and a resume on again.
-    var paste_mode_fd = std.atomic.Value(std.posix.fd_t).init(-1);
+    var paste_mode_fd = std.atomic.Value(std.posix.fd_t).init(io_mod.invalidFd());
     /// Where the cursor goes before the give-back, `row << 16 | col`, while
     /// it rests above what the last frame shows; 0 while it is there
     /// already, such as during a prompt (`Runtime.moveCursorToEnd`).
@@ -188,10 +188,10 @@ const giveback = struct {
         _ = std.c.raise(std.posix.SIG.TSTP);
         // Signal context cannot recover from a failed tcsetattr; without the
         // quiet mode a late answer is echoed, as before this hold existed.
-        if (quiet_held.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, quiet_mode) catch {};
+        if (quiet_held.load(.acquire)) io_mod.tcsetattr(io_mod.stdinFd(), .NOW, quiet_mode) catch {};
         // The approval prompt still waits for its line: pastes are marked again.
         const paste_fd = paste_mode_fd.load(.acquire);
-        if (paste_fd >= 0) _ = std.c.write(paste_fd, paste_mode_on.ptr, paste_mode_on.len);
+        if (!io_mod.fdMissing(paste_fd)) _ = std.c.write(paste_fd, paste_mode_on.ptr, paste_mode_on.len);
         const action = actionOf(suspendHandler);
         std.posix.sigaction(std.posix.SIG.TSTP, &action, null);
         resumed.store(true, .release);
@@ -218,7 +218,7 @@ const suspend_poll_ns = std.time.ns_per_ms;
 pub fn stopWaitingForTerminal() void {
     giveback.stop_waiting.store(true, .release);
     const fd = giveback.wake_fd.load(.acquire);
-    if (fd < 0) return;
+    if (io_mod.fdMissing(fd)) return;
     const byte = [1]u8{0};
     _ = std.c.write(fd, &byte, 1);
 }
@@ -231,22 +231,22 @@ pub fn stopWaitingForTerminal() void {
 pub fn giveBackTerminal() void {
     // Signal context cannot recover from a failed tcsetattr either; a
     // terminal that takes no mode has hung up or gone.
-    if (giveback.own_mode_saved.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, giveback.own_mode) catch {};
+    if (giveback.own_mode_saved.load(.acquire)) io_mod.tcsetattr(io_mod.stdinFd(), .NOW, giveback.own_mode) catch {};
     // The approval prompt's bracketed paste mode goes off with fx, or while
     // it is stopped. Signal context cannot recover from a failed write.
     const paste_fd = giveback.paste_mode_fd.load(.acquire);
-    if (paste_fd >= 0) _ = std.c.write(paste_fd, paste_mode_off.ptr, paste_mode_off.len);
+    if (!io_mod.fdMissing(paste_fd)) _ = std.c.write(paste_fd, paste_mode_off.ptr, paste_mode_off.len);
     if (!giveback.prepared.load(.acquire)) return;
     const end = giveback.end_cell.load(.acquire);
     if (end != 0) {
         var buf: [cursor_move_max_bytes]u8 = undefined;
         const move = cursorMove(&buf, .{ .row = @truncate(end >> 16), .col = @truncate(end) });
         // Signal context cannot recover from a failed write.
-        _ = std.c.write(std.posix.STDOUT_FILENO, move.ptr, move.len);
+        _ = std.c.write(io_mod.stdoutFd(), move.ptr, move.len);
     }
     const bytes = giveback.sequence(giveback.colors.load(.acquire));
     // Signal context cannot recover from a failed write.
-    _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+    _ = std.c.write(io_mod.stdoutFd(), bytes.ptr, bytes.len);
 }
 
 const cursor_move_max_bytes = "\x1b[65535;65535H".len;
@@ -275,7 +275,7 @@ test "a cursor move names its row and column, up to the largest" {
 /// a hang-up, or the end of the input ends it at once; after a Ctrl+C, what
 /// is queued is dropped. Never its bytes in the trace: they may be a secret.
 pub fn settleOpenPasteAtExit() void {
-    settleOpenPasteAtExitOn(std.posix.STDIN_FILENO);
+    settleOpenPasteAtExitOn(io_mod.stdinFd());
 }
 
 /// `settleOpenPasteAtExit` for fx ask's input `fd`.
@@ -284,7 +284,7 @@ pub fn settleOpenPasteAtExitOn(fd: std.posix.fd_t) void {
     if (!paste_marks.holdsTerminalAtExit()) return;
     if (giveback.stop_waiting.load(.acquire)) return dropQueuedInputTraced(fd, "cancel");
     if (terminal_hangup.terminalHungUp(fd)) return;
-    const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
+    const wake = io_mod.pipePair() catch |err| {
         debug_trace.logf("ask", "open paste at exit not read err={s}: queued input is dropped", .{@errorName(err)});
         return dropQueuedInputTraced(fd, "no wake pipe");
     };
@@ -298,7 +298,7 @@ pub fn settleOpenPasteAtExitOn(fd: std.posix.fd_t) void {
     // The notice goes to the terminal, where paste mode went: stderr when it
     // is one, else stdout (`beginRunPasteMode`).
     const paste_fd = giveback.paste_mode_fd.load(.acquire);
-    const notice_fd = if (paste_fd >= 0) paste_fd else std.posix.STDERR_FILENO;
+    const notice_fd = if (!io_mod.fdMissing(paste_fd)) paste_fd else io_mod.stderrFd();
     const outcome = readOpenPasteToEnd(fd, &paste_marks.fx_ask_stdin, paste_marks.fx_ask_line_open.load(.acquire), wake[0], &giveback.stop_waiting, notice_fd);
     debug_trace.logf("ask", "open paste at exit read bytes={d} ended={s} waited={}", .{ outcome.dropped, @tagName(outcome.end), outcome.waited });
     if (outcome.end == .stopped) return dropQueuedInputTraced(fd, "cancel");
@@ -324,11 +324,11 @@ pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker, lin
     }
     defer if (takes_mode) giveback.own_mode_saved.store(false, .release);
     const paste_fd = giveback.paste_mode_fd.load(.acquire);
-    const notice_fd = if (paste_fd >= 0) paste_fd else std.posix.STDERR_FILENO;
+    const notice_fd = if (!io_mod.fdMissing(paste_fd)) paste_fd else io_mod.stderrFd();
     // Nothing sets it: a close signal ends fx through its handler instead,
     // and poll(2) skips the wake fd -1.
     const never_stops: std.atomic.Value(bool) = .init(false);
-    const outcome = readOpenPasteToEnd(fd, marks, line_open, -1, &never_stops, notice_fd);
+    const outcome = readOpenPasteToEnd(fd, marks, line_open, io_mod.invalidFd(), &never_stops, notice_fd);
     debug_trace.logf("decision", "open paste at a [y/N] prompt read bytes={d} ended={s} waited={}", .{ outcome.dropped, @tagName(outcome.end), outcome.waited });
     return if (outcome.end == .input_gone) .input_gone else .ended;
 }
@@ -341,10 +341,10 @@ pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker, lin
 pub fn dropOpenPasteAtClose(may_trace: bool) void {
     if (comptime builtin.target.os.tag == .wasi) return;
     if (!paste_marks.holdsTerminalAtExit()) return;
-    if (may_trace) return dropQueuedInputTraced(std.posix.STDIN_FILENO, "close signal");
+    if (may_trace) return dropQueuedInputTraced(io_mod.stdinFd(), "close signal");
     // A terminal that takes no drop has hung up or gone; signal context
     // cannot trace it.
-    _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
+    _ = io_mod.dropQueuedInput(io_mod.stdinFd());
 }
 
 fn dropQueuedInputTraced(fd: std.posix.fd_t, reason: []const u8) void {
@@ -381,60 +381,112 @@ fn readOpenPasteToEnd(
     var result: OpenPasteRead = .{ .end = .ended };
     var line_open = line_open_before;
     if (terminal_hangup.terminalHungUp(fd)) return .{ .end = .input_gone };
-    const own = io_mod.tcgetattr(fd) catch null;
-    if (own) |mode| {
-        var reading = mode;
-        reading.lflag.ICANON = false;
-        reading.lflag.ECHO = false;
-        reading.cc[@backingInt(std.posix.V.MIN)] = 0;
-        reading.cc[@backingInt(std.posix.V.TIME)] = 0;
-        // A terminal that takes no mode is read as it is: the wait still
-        // ends at the end marker, a stop, or the end of the input.
-        io_mod.tcsetattr(fd, .NOW, reading) catch |err| {
-            debug_trace.logf("ask", "terminal mode for the open paste read not set err={s}", .{@errorName(err)});
+    if (comptime builtin.target.os.tag != .windows) {
+        const own = io_mod.tcgetattr(fd) catch null;
+        if (own) |mode| {
+            var reading = mode;
+            reading.lflag.ICANON = false;
+            reading.lflag.ECHO = false;
+            reading.cc[@backingInt(std.posix.V.MIN)] = 0;
+            reading.cc[@backingInt(std.posix.V.TIME)] = 0;
+            // A terminal that takes no mode is read as it is: the wait still
+            // ends at the end marker, a stop, or the end of the input.
+            io_mod.tcsetattr(fd, .NOW, reading) catch |err| {
+                debug_trace.logf("ask", "terminal mode for the open paste read not set err={s}", .{@errorName(err)});
+            };
+        }
+        defer if (own) |mode| io_mod.tcsetattr(fd, .NOW, mode) catch |err| {
+            debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={s}", .{@errorName(err)});
         };
+        // It says once what it waits for: a paste, then a line that the paste's
+        // text left open.
+        var said: enum { nothing, paste, line } = .nothing;
+        while (true) {
+            if (stop.load(.acquire)) {
+                result.end = .stopped;
+                break;
+            }
+            var fds = [_]poll_fd.PollFd{
+                .{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 },
+                .{ .fd = wake_fd, .events = poll_fd.POLL.IN, .revents = 0 },
+            };
+            const waiting = paste_marks.leftUnfinished(marks, line_open);
+            const waits_for: @TypeOf(said) = if (marks.inside) .paste else .line;
+            if (waiting and said != waits_for and !inputWaits(fd)) {
+                result.waited = true;
+                said = waits_for;
+                const notice = if (waits_for == .paste) open_paste_notice else open_line_notice;
+                _ = std.c.write(notice_fd, notice.ptr, notice.len);
+            }
+            const ready = std.c.poll(&fds, fds.len, if (waiting) -1 else 0);
+            if (ready < 0) {
+                if (std.posix.errno(ready) == .INTR) continue;
+                result.end = .input_gone;
+                break;
+            }
+            if (fds[1].revents != 0) {
+                var wake_bytes: [16]u8 = undefined;
+                _ = std.c.read(wake_fd, &wake_bytes, wake_bytes.len);
+                continue;
+            }
+            if (ready == 0) break;
+            if (fds[0].revents & poll_fd.POLL.IN == 0) {
+                result.end = .input_gone;
+                break;
+            }
+            var bytes: [4096]u8 = undefined;
+            const n = switch (ready_read.afterReady(std.posix.read(fd, &bytes))) {
+                .bytes => |count| count,
+                .again => continue,
+                .ended, .failed => {
+                    result.end = .input_gone;
+                    break;
+                },
+            };
+            line_open = paste_marks.feedLine(marks, bytes[0..n], line_open);
+            result.dropped += n;
+        }
+        if (result.end != .stopped) paste_marks.fx_ask_read_cut.store(false, .release);
+        return result;
     }
-    defer if (own) |mode| io_mod.tcsetattr(fd, .NOW, mode) catch |err| {
-        debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={s}", .{@errorName(err)});
-    };
-    // It says once what it waits for: a paste, then a line that the paste's
-    // text left open.
+
     var said: enum { nothing, paste, line } = .nothing;
     while (true) {
         if (stop.load(.acquire)) {
             result.end = .stopped;
             break;
         }
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
-        };
         const waiting = paste_marks.leftUnfinished(marks, line_open);
         const waits_for: @TypeOf(said) = if (marks.inside) .paste else .line;
         if (waiting and said != waits_for and !inputWaits(fd)) {
             result.waited = true;
             said = waits_for;
             const notice = if (waits_for == .paste) open_paste_notice else open_line_notice;
-            _ = std.c.write(notice_fd, notice.ptr, notice.len);
+            writeFd(notice_fd, notice);
         }
-        const ready = std.c.poll(&fds, fds.len, if (waiting) -1 else 0);
-        if (ready < 0) {
-            if (std.posix.errno(ready) == .INTR) continue;
+        var fds_buf: [2]poll_fd.PollFd = undefined;
+        var nfds: usize = 1;
+        fds_buf[0] = .{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 };
+        if (!io_mod.fdMissing(wake_fd)) {
+            fds_buf[1] = .{ .fd = wake_fd, .events = poll_fd.POLL.IN, .revents = 0 };
+            nfds = 2;
+        }
+        const ready = poll_fd.poll(fds_buf[0..nfds], if (waiting) -1 else 0) catch {
             result.end = .input_gone;
             break;
-        }
-        if (fds[1].revents != 0) {
+        };
+        if (nfds == 2 and fds_buf[1].revents != 0) {
             var wake_bytes: [16]u8 = undefined;
-            _ = std.c.read(wake_fd, &wake_bytes, wake_bytes.len);
+            _ = readFd(wake_fd, &wake_bytes) catch {};
             continue;
         }
         if (ready == 0) break;
-        if (fds[0].revents & std.posix.POLL.IN == 0) {
+        if (fds_buf[0].revents & poll_fd.POLL.IN == 0) {
             result.end = .input_gone;
             break;
         }
         var bytes: [4096]u8 = undefined;
-        const n = switch (ready_read.afterReady(std.posix.read(fd, &bytes))) {
+        const n = switch (ready_read.afterReady(readFd(fd, &bytes))) {
             .bytes => |count| count,
             .again => continue,
             .ended, .failed => {
@@ -449,10 +501,36 @@ fn readOpenPasteToEnd(
     return result;
 }
 
+fn readFdWindows(fd: std.posix.fd_t, buffer: []u8) !usize {
+    if (fd == io_mod.stdinFd()) return io_mod.readStdin(buffer);
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    return file.readStreaming(io_mod.getIo(), &.{buffer}) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => |e| e,
+    };
+}
+
+fn readFdPosix(fd: std.posix.fd_t, buffer: []u8) !usize {
+    return std.posix.read(fd, buffer);
+}
+
+const readFd = if (builtin.target.os.tag == .windows) readFdWindows else readFdPosix;
+
+fn writeFdWindows(fd: std.posix.fd_t, bytes: []const u8) void {
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    file.writeStreamingAll(io_mod.getIo(), bytes) catch {};
+}
+
+fn writeFdPosix(fd: std.posix.fd_t, bytes: []const u8) void {
+    _ = std.c.write(fd, bytes.ptr, bytes.len);
+}
+
+const writeFd = if (builtin.target.os.tag == .windows) writeFdWindows else writeFdPosix;
+
 fn inputWaits(fd: std.posix.fd_t) bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 0) catch return false;
-    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+    const ready = poll_fd.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & poll_fd.POLL.IN != 0;
 }
 
 const paste_mode_on = "\x1b[?2004h";
@@ -474,12 +552,12 @@ pub fn beginPasteMode(fd: std.posix.fd_t) void {
 
 /// Whether a prompt already turned bracketed paste mode on.
 pub fn pasteModeHeld() bool {
-    return giveback.paste_mode_fd.load(.acquire) >= 0;
+    return !io_mod.fdMissing(giveback.paste_mode_fd.load(.acquire));
 }
 
 pub fn endPasteMode() void {
-    const fd = giveback.paste_mode_fd.swap(-1, .acq_rel);
-    if (fd >= 0) _ = std.c.write(fd, paste_mode_off.ptr, paste_mode_off.len);
+    const fd = giveback.paste_mode_fd.swap(io_mod.invalidFd(), .acq_rel);
+    if (!io_mod.fdMissing(fd)) _ = std.c.write(fd, paste_mode_off.ptr, paste_mode_off.len);
     if (!giveback.prepared.load(.acquire)) giveback.uninstallSuspend();
 }
 
@@ -627,7 +705,7 @@ pub const Runtime = struct {
     room_stopped: std.Io.Condition = .init,
     /// Wakes the task or a wait for room: its read end is polled with the
     /// terminal, and a Ctrl+C writes to it (`stopWaitingForTerminal`).
-    wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+    wake_pipe: [2]std.posix.fd_t = .{ io_mod.invalidFd(), io_mod.invalidFd() },
     /// Taken by every push, so only one thread writes the live area at a time.
     /// `beginOutsidePrompt` takes it too and keeps it until `endOutsidePrompt`,
     /// so pushes from other threads wait while a prompt owns the screen.
@@ -638,7 +716,7 @@ pub const Runtime = struct {
         header: ui_render.AskHeader,
         no_color: bool,
     ) !Runtime {
-        const raw_layout = try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0);
+        const raw_layout = try ui_terminal.queryLayout(io_mod.stdoutFd(), 0);
         const layout = zeroFooterLayout(raw_layout);
         var terminal = shell_runtime.TerminalState{};
         var theme_notice: ThemeNotice = .{};
@@ -691,13 +769,13 @@ pub const Runtime = struct {
         // init counts as a taker. A first frame the terminal did not take
         // waits for the first push, or for `finish`.
         self.takers = 1;
-        self.wake_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| blk: {
+        self.wake_pipe = io_mod.pipePair() catch |err| blk: {
             debug_trace.logf("ask", "wake pipe not made err={s}: a wait for the terminal cannot be woken", .{@errorName(err)});
-            break :blk .{ -1, -1 };
+            break :blk .{ io_mod.invalidFd(), io_mod.invalidFd() };
         };
         // A Ctrl+C that came before, during the probe, stays: the Ctrl+C
         // handler's install clears the stop, not this (`clearStopWaiting`).
-        if (stdout_file.handle == std.posix.STDOUT_FILENO) giveback.wake_fd.store(self.wake_pipe[1], .release);
+        if (stdout_file.handle == io_mod.stdoutFd()) giveback.wake_fd.store(self.wake_pipe[1], .release);
 
         const banner = try ui_render.askHeaderMessage(alloc, header);
         defer alloc.free(banner);
@@ -761,7 +839,7 @@ pub const Runtime = struct {
         if (owed) |queue| std.mem.swap(transcript_io.OwedBytes, &self.shell.terminal_owed, queue);
         self.terminal_prepared = true;
         try self.writeTerminalBytes(prepare_terminal_sequence);
-        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
+        if (self.shell.stdout_file.handle == io_mod.stdoutFd()) {
             giveback.prepared.store(true, .release);
             giveback.installSuspend();
         }
@@ -791,11 +869,11 @@ pub const Runtime = struct {
             self.restoreTerminal() catch {};
         }
         self.shell.deinit(self.alloc);
-        if (self.wake_pipe[1] >= 0) {
-            if (giveback.wake_fd.load(.acquire) == self.wake_pipe[1]) giveback.wake_fd.store(-1, .release);
+        if (!io_mod.fdMissing(self.wake_pipe[1])) {
+            if (giveback.wake_fd.load(.acquire) == self.wake_pipe[1]) giveback.wake_fd.store(io_mod.invalidFd(), .release);
             _ = std.c.close(self.wake_pipe[0]);
             _ = std.c.close(self.wake_pipe[1]);
-            self.wake_pipe = .{ -1, -1 };
+            self.wake_pipe = .{ io_mod.invalidFd(), io_mod.invalidFd() };
         }
         self.finished = true;
         self.freed = true;
@@ -1043,7 +1121,7 @@ pub const Runtime = struct {
     /// shadow says, and with `writing` the theme's colors too, since a frame
     /// that goes out now can set them before the shadow knows.
     fn publishColors(self: *const Runtime, writing: bool) void {
-        if (self.shell.stdout_file.handle != std.posix.STDOUT_FILENO) return;
+        if (self.shell.stdout_file.handle != io_mod.stdoutFd()) return;
         const shadow = self.shell.shadow_vt orelse return;
         var held = giveback.bits(shadow.default_foreground != null, shadow.default_background != null);
         if (writing) held |= giveback.bits(
@@ -1089,7 +1167,7 @@ pub const Runtime = struct {
         if (self.takers > 0 or self.finished) return;
         if (giveback.stop_waiting.load(.acquire)) return;
         if (comptime builtin.single_threaded) return;
-        if (self.wake_pipe[0] < 0) return;
+        if (io_mod.fdMissing(self.wake_pipe[0])) return;
         switch (self.room) {
             // It sees the new bytes on its next step.
             .running => return,
@@ -1260,13 +1338,13 @@ pub const Runtime = struct {
     }
 
     fn wake(self: *Runtime) void {
-        if (self.wake_pipe[1] < 0) return;
+        if (io_mod.fdMissing(self.wake_pipe[1])) return;
         const byte = [1]u8{0};
         _ = std.c.write(self.wake_pipe[1], &byte, 1);
     }
 
     fn drainWakePipe(self: *Runtime) void {
-        if (self.wake_pipe[0] < 0) return;
+        if (io_mod.fdMissing(self.wake_pipe[0])) return;
         var buf: [64]u8 = undefined;
         while (std.c.read(self.wake_pipe[0], &buf, buf.len) > 0) {}
     }
@@ -1587,7 +1665,7 @@ pub const Runtime = struct {
     /// Publishes `end` for the signal give-back, as `publishColors` does
     /// the colors: only for fx ask's own terminal.
     fn publishEnd(self: *const Runtime) void {
-        if (self.shell.stdout_file.handle != std.posix.STDOUT_FILENO) return;
+        if (self.shell.stdout_file.handle != io_mod.stdoutFd()) return;
         giveback.end_cell.store(if (self.end) |cell| @as(u32, cell.row) << 16 | cell.col else 0, .release);
     }
 
@@ -1630,10 +1708,10 @@ pub const Runtime = struct {
             try self.writeTerminalBytes(ui_terminal.themeColorsResetSequence(shadow.default_foreground != null, shadow.default_background != null));
         }
         try self.writeTerminalBytes(restore_terminal_sequence);
-        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
+        if (self.shell.stdout_file.handle == io_mod.stdoutFd()) {
             giveback.prepared.store(false, .release);
             // Paste mode still on keeps the suspend handler until it ends.
-            if (giveback.paste_mode_fd.load(.acquire) < 0) giveback.uninstallSuspend();
+            if (io_mod.fdMissing(giveback.paste_mode_fd.load(.acquire))) giveback.uninstallSuspend();
         }
     }
 
@@ -1970,7 +2048,7 @@ fn settleLateAnswers(at: []const u8) void {
     const result: late_answers.Read = if (giveback.stop_waiting.load(.acquire))
         .{ .outcome = .stopped }
     else
-        probe_answers.answers.readMarked(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, &paste_marks.fx_ask_stdin);
+        probe_answers.answers.readMarked(io_mod.stdinFd(), io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, &paste_marks.fx_ask_stdin);
     late_answers.trace(at, result);
     noteAnswerRead(before);
     // What the bound left unread may be a paste's rest.
@@ -2005,7 +2083,7 @@ fn releaseLateAnswers() void {
     giveback.quiet_held.store(false, .release);
     // Without dropping unread input: keys typed after the answers stay for
     // the shell or the prompt.
-    io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, own) catch |err| {
+    io_mod.tcsetattr(io_mod.stdinFd(), .NOW, own) catch |err| {
         debug_trace.logf("ask", "terminal mode not put back after late probe answers err={s}", .{@errorName(err)});
     };
 }
@@ -2027,7 +2105,7 @@ fn probeTerminal(
         const fallback_light = if (no_color) false else ui_render.explicitThemeOverride() orelse false;
         ui_render.initTheme(fallback_light, null);
     }
-    if (std.c.isatty(std.posix.STDIN_FILENO) == 0) return fallback;
+    if (std.c.isatty(io_mod.stdinFd()) == 0) return fallback;
     // Every byte the probe reads goes through the paste tracker too.
     terminal.paste_seen = &paste_marks.fx_ask_stdin;
     const before = paste_marks.fx_ask_stdin;
@@ -3872,8 +3950,8 @@ fn closeOpenPastePipes(pipes: [3][2]std.posix.fd_t) void {
 }
 
 fn testNoticeText(notice_fd: std.posix.fd_t, out: []u8) []const u8 {
-    var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 0) catch return "";
+    var fds = [_]poll_fd.PollFd{.{ .fd = notice_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+    const ready = poll_fd.poll(&fds, 0) catch return "";
     if (ready == 0) return "";
     const n = std.c.read(notice_fd, out.ptr, out.len);
     return if (n > 0) out[0..@intCast(n)] else "";
@@ -3890,9 +3968,9 @@ test "an open paste at exit is read to its end marker however late its rest come
     const Rest = struct {
         /// The paste's rest, after the wait began.
         fn write(write_fd: std.posix.fd_t, notice_fd: std.posix.fd_t) void {
-            var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            var fds = [_]poll_fd.PollFd{.{ .fd = notice_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
             // A failed or timed-out poll only acts sooner; the test's checks decide.
-            _ = std.posix.poll(&fds, 5_000) catch {};
+            _ = poll_fd.poll(&fds, 5_000) catch {};
             // The end marker may be forged, so the line after it is read
             // to its end too.
             const rest = "echo two\n\x1b[201~\r";
@@ -3960,9 +4038,9 @@ test "a stop request wakes the wait for an open paste at exit at once" {
     const Stop = struct {
         /// The Ctrl+C handler's two steps, after the wait began.
         fn send(flag: *std.atomic.Value(bool), wake_fd: std.posix.fd_t, notice_fd: std.posix.fd_t) void {
-            var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            var fds = [_]poll_fd.PollFd{.{ .fd = notice_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
             // A failed or timed-out poll only acts sooner; the test's checks decide.
-            _ = std.posix.poll(&fds, 5_000) catch {};
+            _ = poll_fd.poll(&fds, 5_000) catch {};
             flag.store(true, .release);
             _ = std.c.write(wake_fd, "x", 1);
         }

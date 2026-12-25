@@ -1031,7 +1031,7 @@ fn stopMcpStoreInput(
     pid: std.posix.pid_t,
 ) void {
     watch.stop(select.io);
-    std.posix.kill(pid, .KILL) catch |err| {
+    std.posix.kill(pid, io_mod.forceStopSignal()) catch |err| {
         debug_trace.logf("keychain", "store write kill failed err={s}", .{@errorName(err)});
     };
     while (select.cancel()) |_| {}

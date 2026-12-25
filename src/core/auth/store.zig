@@ -344,7 +344,7 @@ fn factsAt(dir: std.Io.Dir, name: []const u8) ?FileFacts {
     return .{
         .kind = stat.kind,
         .links = stat.nlink,
-        .permission_bits = @intCast(stat.permissions.toMode() & 0o777),
+        .permission_bits = @intCast(io_mod.permissionsMode(stat.permissions) & 0o777),
         .owner = ownerAt(dir, name),
     };
 }
@@ -372,7 +372,7 @@ fn factsOf(file: std.Io.File, stat: std.Io.File.Stat) FileFacts {
     return .{
         .kind = stat.kind,
         .links = stat.nlink,
-        .permission_bits = @intCast(stat.permissions.toMode() & 0o777),
+        .permission_bits = @intCast(io_mod.permissionsMode(stat.permissions) & 0o777),
         .owner = ownerOf(file),
     };
 }
@@ -535,7 +535,7 @@ test "read gives a private file's bytes, and null when there is none" {
     defer dir.close();
     const alloc = std.testing.allocator;
     try std.testing.expect((try read(alloc, dir.dir, "api-key", "~/.fx/api-key", .secret, 64)) == null);
-    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = "api-key", .data = "fxsentinel-d4-store-1", .flags = .{ .permissions = .fromMode(0o600) } });
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = "api-key", .data = "fxsentinel-d4-store-1", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     const bytes = (try read(alloc, dir.dir, "api-key", "~/.fx/api-key", .secret, 64)).?;
     defer secret.zeroAndFree(alloc, bytes);
     try std.testing.expectEqualStrings("fxsentinel-d4-store-1", bytes);
@@ -548,7 +548,7 @@ test "read and presence refuse a file with another hard link or open to others" 
     var dir = try testDir(&tmp);
     defer dir.close();
     const alloc = std.testing.allocator;
-    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = "api-key", .data = "fxsentinel-d4-store-2", .flags = .{ .permissions = .fromMode(0o600) } });
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = "api-key", .data = "fxsentinel-d4-store-2", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try dir.dir.symLink(io_mod.getIo(), "api-key", "link-to-key", .{});
     try std.Io.Dir.hardLink(dir.dir, "api-key", tmp.dir, "second-link", io_mod.getIo(), .{});
     try std.testing.expectError(error.CredentialFileRefused, read(alloc, dir.dir, "api-key", "~/.fx/api-key", .secret, 64));
@@ -557,7 +557,7 @@ test "read and presence refuse a file with another hard link or open to others" 
     try tmp.dir.deleteFile(io_mod.getIo(), "second-link");
 
     var file = try dir.dir.openFile(io_mod.getIo(), "api-key", .{});
-    try file.setPermissions(io_mod.getIo(), .fromMode(0o644));
+    try file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o644));
     file.close(io_mod.getIo());
     try std.testing.expectError(error.CredentialFileRefused, read(alloc, dir.dir, "api-key", "~/.fx/api-key", .secret, 64));
     try std.testing.expectEqual(@as(?Refusal, .open_to_others), refusalNow(dir.dir, "api-key", .secret));
@@ -579,12 +579,12 @@ test "a save under the lock replaces a file fx reads private to the user, and de
     var dir = try testDir(&tmp);
     defer dir.close();
     const alloc = std.testing.allocator;
-    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = "token-pass.json", .data = "old", .flags = .{ .permissions = .fromMode(0o644) } });
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = "token-pass.json", .data = "old", .flags = .{ .permissions = io_mod.permissionsFromMode(0o644) } });
     var held = try lock(&dir, "token-pass.json", "~/.fx/token-pass.json", .record, "token-pass.lock", lock_wait_ms);
     try std.testing.expectEqual(Found.read, held.current());
     try held.save(alloc, "new");
     const stat = try dir.dir.statFile(io_mod.getIo(), "token-pass.json", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(io_mod.permissionsMode(stat.permissions) & 0o777)));
     const bytes = (try held.read(alloc, 64)).?;
     defer secret.zeroAndFree(alloc, bytes);
     try std.testing.expectEqualStrings("new", bytes);
@@ -599,7 +599,7 @@ test "a save or delete leaves a file fx refused as it is" {
     var dir = try testDir(&tmp);
     defer dir.close();
     const alloc = std.testing.allocator;
-    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = "api-key", .data = "fxsentinel-f5001-kept", .flags = .{ .permissions = .fromMode(0o644) } });
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = "api-key", .data = "fxsentinel-f5001-kept", .flags = .{ .permissions = io_mod.permissionsFromMode(0o644) } });
     var held = try lock(&dir, "api-key", "~/.fx/api-key", .secret, "api-key.lock", lock_wait_ms);
     defer held.release();
     try std.testing.expectEqual(Found.refused, held.current());
@@ -609,5 +609,5 @@ test "a save or delete leaves a file fx refused as it is" {
     defer alloc.free(kept);
     try std.testing.expectEqualStrings("fxsentinel-f5001-kept", kept);
     const stat = try dir.dir.statFile(io_mod.getIo(), "api-key", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+    try std.testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(io_mod.permissionsMode(stat.permissions) & 0o777)));
 }

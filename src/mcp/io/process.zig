@@ -143,7 +143,7 @@ const helper = struct {
             .stdout = .ignore,
             .stderr = .ignore,
             // Its own group, so the terminal's Ctrl-C doesn't reach it.
-            .pgid = 0,
+            .pgid = if (builtin.target.os.tag == .windows) null else 0,
         }) catch return;
         const fd = child.stdin.?.handle;
         // A write never waits on it.
@@ -189,20 +189,40 @@ fn windowsWait(handle: std.os.windows.HANDLE) void {
 const WaitReply = struct {
     result: std.posix.pid_t,
     err: std.posix.E,
+    running: bool = false,
 };
 
 /// Makes the real waitpid calls. Tests pass a fake with the same methods.
 const SystemWaiter = struct {
     /// Asks without blocking whether `pid` has ended.
     fn poll(_: *SystemWaiter, pid: std.posix.pid_t, status: *c_int) WaitReply {
-        const result = std.c.waitpid(pid, status, std.c.W.NOHANG);
-        return .{ .result = result, .err = std.posix.errno(result) };
+        if (comptime builtin.target.os.tag == .windows) {
+            const kernel = struct {
+                extern "kernel32" fn WaitForSingleObject(handle: std.os.windows.HANDLE, ms: std.os.windows.DWORD) callconv(.winapi) std.os.windows.DWORD;
+                extern "kernel32" fn GetExitCodeProcess(handle: std.os.windows.HANDLE, code: *std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL;
+            };
+            const waited = kernel.WaitForSingleObject(pid, 0);
+            if (waited == 258) return .{ .result = pid, .err = .SUCCESS, .running = true };
+            if (waited != 0) return .{ .result = pid, .err = .CHILD };
+            var code: std.os.windows.DWORD = 0;
+            if (@backingInt(kernel.GetExitCodeProcess(pid, &code)) == 0) return .{ .result = pid, .err = .CHILD };
+            status.* = @intCast(code);
+            return .{ .result = pid, .err = .SUCCESS };
+        } else {
+            const result = std.c.waitpid(pid, status, std.c.W.NOHANG);
+            return .{ .result = result, .err = std.posix.errno(result) };
+        }
     }
 
     /// Waits until `pid` has ended.
     fn block(_: *SystemWaiter, pid: std.posix.pid_t) WaitReply {
-        const result = std.c.waitpid(pid, null, 0);
-        return .{ .result = result, .err = std.posix.errno(result) };
+        if (comptime builtin.target.os.tag == .windows) {
+            windowsWait(pid);
+            return .{ .result = pid, .err = .SUCCESS };
+        } else {
+            const result = std.c.waitpid(pid, null, 0);
+            return .{ .result = result, .err = std.posix.errno(result) };
+        }
     }
 };
 
@@ -220,7 +240,10 @@ fn reapKilledAndTell(io: std.Io, pid: std.posix.pid_t, waiter: anytype) void {
 fn reapKilled(pid: std.posix.pid_t, waiter: anytype) void {
     while (true) {
         const reply = waiter.block(pid);
-        if (reply.result == -1 and reply.err == .INTR) continue;
+        if (comptime builtin.target.os.tag == .windows) {
+            if (reply.running) continue;
+            return;
+        } else if (reply.result == -1 and reply.err == .INTR) continue;
         return;
     }
 }
@@ -310,9 +333,13 @@ const stderr_drain_ms = 250;
 const stderr_poll_ms = 1;
 
 fn exitOf(status: u32) ?Exit {
-    if (std.c.W.IFEXITED(status)) return .{ .code = std.c.W.EXITSTATUS(status) };
-    if (std.c.W.IFSIGNALED(status)) return .{ .signal = @truncate(@backingInt(std.c.W.TERMSIG(status))) };
-    return null;
+    if (comptime builtin.target.os.tag == .windows) {
+        return .{ .code = @truncate(status) };
+    } else {
+        if (std.c.W.IFEXITED(status)) return .{ .code = std.c.W.EXITSTATUS(status) };
+        if (std.c.W.IFSIGNALED(status)) return .{ .signal = @truncate(@backingInt(std.c.W.TERMSIG(status))) };
+        return null;
+    }
 }
 
 pub const Error = core.StepError || std.Io.Cancelable || std.Io.ConcurrentError || std.mem.Allocator.Error || error{TraceFailed};
@@ -435,8 +462,12 @@ pub const Process = struct {
         everyone.mutex.unlock(p.io);
         p.pid_lock.lockUncancelable(p.io);
         if (p.pid) |pid| {
-            // The whole group, as `signal` does.
-            std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
+            if (comptime builtin.target.os.tag == .windows) {
+                std.posix.kill(pid, .TERM) catch {};
+            } else {
+                // The whole group, as `signal` does.
+                std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
+            }
             var system: SystemWaiter = .{};
             reapKilledAndTell(p.io, pid, &system);
             p.releaseSpawned();
@@ -626,7 +657,7 @@ pub const Process = struct {
                 .stdout = .pipe,
                 .stderr = .pipe,
                 // A new process group, led by the server.
-                .pgid = 0,
+                .pgid = if (builtin.target.os.tag == .windows) null else 0,
             })) catch |err| {
             p.gpa.destroy(stdin);
             return err;
@@ -854,7 +885,10 @@ pub const Process = struct {
             p.pid_lock.lockUncancelable(p.io);
             var status: c_int = 0;
             const reply = waiter.poll(pid, &status);
-            const step = classifyWait(pid, reply.result, reply.err);
+            const step = if (comptime builtin.target.os.tag == .windows)
+                (if (reply.running) WaitStep.running else classifyWait(pid, reply.result, reply.err))
+            else
+                classifyWait(pid, reply.result, reply.err);
             if (step == .exited) p.exit = exitOf(@bitCast(status));
             const gone = step == .exited or step == .gone;
             if (gone) {
@@ -881,9 +915,14 @@ pub const Process = struct {
     /// it was reaped while it runs (`tests/tla/mcp/ExitReaper.tla` Reap). Any
     /// other -1 means the pid is no longer ours to wait for.
     fn classifyWait(pid: std.posix.pid_t, result: std.posix.pid_t, err: std.posix.E) WaitStep {
-        if (result == pid) return .exited;
-        if (result == -1) return if (err == .INTR) .retry else .gone;
-        return .running;
+        if (comptime builtin.target.os.tag == .windows) {
+            if (err != .SUCCESS) return .gone;
+            return .exited;
+        } else {
+            if (result == pid) return .exited;
+            if (result == -1) return if (err == .INTR) .retry else .gone;
+            return .running;
+        }
     }
 
     /// Waits up to `stderr_drain_ms` for `generation`'s stderr reader to

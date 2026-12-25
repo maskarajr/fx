@@ -900,12 +900,12 @@ test "an agent folder fx may not search makes every target count, and a profile 
         var name: std.Io.Writer = .fixed(&name_buffer);
         try name.print("home/.fx/agents/locked{d:0>2}", .{index});
         try fx.tmp.dir.createDirPath(io, name.buffered());
-        try fx.tmp.dir.setFilePermissions(io, name.buffered(), .fromMode(0o000), .{});
+        try fx.tmp.dir.setFilePermissions(io, name.buffered(), io_mod.permissionsFromMode(0o000), .{});
     }
     defer for (0..64) |index| {
         var name: std.Io.Writer = .fixed(&name_buffer);
         name.print("home/.fx/agents/locked{d:0>2}", .{index}) catch continue;
-        fx.tmp.dir.setFilePermissions(io, name.buffered(), .fromMode(0o700), .{}) catch {};
+        fx.tmp.dir.setFilePermissions(io, name.buffered(), io_mod.permissionsFromMode(0o700), .{}) catch {};
     };
     try fx.tmp.dir.createDirPath(io, "home/.fx/agents/writer");
     try fx.write("home/dotfiles/writer-voice.md");
@@ -922,8 +922,8 @@ test "an agents folder that cannot be listed makes every target count, and the r
     defer fx.deinit(alloc);
     const io = io_mod.getIo();
     try fx.tmp.dir.createDirPath(io, "home/.fx/agents");
-    try fx.tmp.dir.setFilePermissions(io, "home/.fx/agents", .fromMode(0o000), .{});
-    defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents", .fromMode(0o700), .{}) catch {};
+    try fx.tmp.dir.setFilePermissions(io, "home/.fx/agents", io_mod.permissionsFromMode(0o000), .{});
+    defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents", io_mod.permissionsFromMode(0o700), .{}) catch {};
     // A process that reads every folder anyway, as root does, lists it fine; there is nothing to fail then.
     if (fx.tmp.dir.openDir(io, "home/.fx/agents", .{ .iterate = true })) |opened| {
         var dir = opened;
@@ -951,8 +951,8 @@ test "a plain agent folder fx may not search, whose profile links to a file outs
     try fx.tmp.dir.createDirPath(io, "home/.fx/agents/helper");
     try fx.link(alloc, "home/dotfiles/real-prompt.txt", "home/.fx/agents/helper/prompt.md", false);
     try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/real-prompt.txt"));
-    try fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/helper", .fromMode(0o000), .{});
-    defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/helper", .fromMode(0o700), .{}) catch {};
+    try fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/helper", io_mod.permissionsFromMode(0o000), .{});
+    defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/helper", io_mod.permissionsFromMode(0o700), .{}) catch {};
     if (fx.tmp.dir.openDir(io, "home/.fx/agents/helper", .{ .iterate = true })) |opened| {
         var dir = opened;
         dir.close(io);
@@ -973,7 +973,7 @@ test "a plain agent folder fx may not search, whose profile links to a file outs
 /// false when this process lists the folder anyway, as root does; the caller then skips.
 fn lockFolder(dir: std.Io.Dir, path: []const u8) !bool {
     const io = io_mod.getIo();
-    try dir.setFilePermissions(io, path, .fromMode(0o000), .{});
+    try dir.setFilePermissions(io, path, io_mod.permissionsFromMode(0o000), .{});
     var opened = dir.openDir(io, path, .{ .iterate = true }) catch return true;
     opened.close(io);
     return false;
@@ -1036,7 +1036,7 @@ test "a control folder fx may not search makes every target count, and the refus
         try fx.link(alloc, case.real, case.link, false);
         const locked = try lockFolder(fx.tmp.dir, case.folder);
         // A folder left locked fails only the temporary folder's cleanup, which reports it.
-        defer fx.tmp.dir.setFilePermissions(io, case.folder, .fromMode(0o700), .{}) catch {};
+        defer fx.tmp.dir.setFilePermissions(io, case.folder, io_mod.permissionsFromMode(0o700), .{}) catch {};
         if (!locked) return error.SkipZigTest;
         // The file the hidden link points to, and any other file: fx cannot tell which one the link leads to.
         try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, case.real));
@@ -1080,7 +1080,7 @@ test "the refusal for a control file names it, also while an agent folder cannot
     try fx.tmp.dir.createDirPath(io, "home/.fx/agents/locked");
     const locked = try lockFolder(fx.tmp.dir, "home/.fx/agents/locked");
     // A folder left locked fails only the temporary folder's cleanup, which reports it.
-    defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/locked", .fromMode(0o700), .{}) catch {};
+    defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/locked", io_mod.permissionsFromMode(0o700), .{}) catch {};
     if (!locked) return error.SkipZigTest;
     try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/.fx/mcp.json"));
     const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/.fx/mcp.json" });
@@ -1134,7 +1134,7 @@ test "a symlinked control folder that leads into a folder fx may not search: the
     try fx.link(alloc, "home/dotfiles/locked/sandbox", "home/.fx/sandbox", true);
     const locked = try lockFolder(fx.tmp.dir, "home/dotfiles/locked");
     // A folder left locked fails only the temporary folder's cleanup, which reports it.
-    defer fx.tmp.dir.setFilePermissions(io, "home/dotfiles/locked", .fromMode(0o700), .{}) catch {};
+    defer fx.tmp.dir.setFilePermissions(io, "home/dotfiles/locked", io_mod.permissionsFromMode(0o700), .{}) catch {};
     if (!locked) return error.SkipZigTest;
     try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/notes.md"));
     const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/notes.md" });
@@ -1170,7 +1170,7 @@ test "a symlinked agents folder or agent folder that leads into a folder fx may 
         try fx.link(alloc, case.real, case.link, true);
         const locked = try lockFolder(fx.tmp.dir, "home/dotfiles/locked");
         // A folder left locked fails only the temporary folder's cleanup, which reports it.
-        defer fx.tmp.dir.setFilePermissions(io, "home/dotfiles/locked", .fromMode(0o700), .{}) catch {};
+        defer fx.tmp.dir.setFilePermissions(io, "home/dotfiles/locked", io_mod.permissionsFromMode(0o700), .{}) catch {};
         if (!locked) return error.SkipZigTest;
         try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/notes.md"));
         const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/notes.md" });

@@ -164,7 +164,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             var file = current.file;
 
             const stat = current.stat;
-            if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
+            if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
                 debug_trace.logf("auth", spec.trace_label ++ " session load failed step=permissions err=InsecureAuthFile", .{});
                 return error.InsecureAuthFile;
             }
@@ -457,7 +457,7 @@ test "saving and loading a subscription session gives back no block that still h
             defer secret.zeroAndFree(std.testing.allocator, text);
             var file = try tmp.dir.createFile(std.testing.io, "test-auth.json", .{
                 .truncate = true,
-                .permissions = std.Io.File.Permissions.fromMode(0o600),
+                .permissions = io_mod.permissionsFromMode(0o600),
             });
             defer file.close(std.testing.io);
             try file.writeStreamingAll(std.testing.io, text);
@@ -479,7 +479,7 @@ test "a subscription auth file of exactly max_auth_file_bytes loads" {
     defer alloc.free(full);
     @memcpy(full[0..head.len], head);
     @memset(full[head.len..], ' ');
-    var file = try tmp.dir.createFile(std.testing.io, "test-auth.json", .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    var file = try tmp.dir.createFile(std.testing.io, "test-auth.json", .{ .truncate = true, .permissions = io_mod.permissionsFromMode(0o600) });
     try file.writeStreamingAll(std.testing.io, full);
     file.close(std.testing.io);
 

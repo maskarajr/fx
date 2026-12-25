@@ -1,3 +1,4 @@
+const poll_fd = @import("../core/shared/poll_fd.zig");
 const experiment_build = @import("../core/config/experiment_build.zig");
 const std = @import("std");
 const text_utils = @import("../core/shared/text_utils.zig");
@@ -7886,8 +7887,8 @@ test "a catalog load that ends between the ACP loop's send and its wait still wa
     // The load ends now, before the loop decides how to wait: its wake byte
     // shows it ended.
     catalog.released.set(io);
-    var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    var wake = [_]poll_fd.PollFd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try std.testing.expect(fixture.state.capability_resolver.loadEnded());
     // Its byte is gone, as when the loop's last wait read it.
     catalog_update.drainWakeForTest(&fixture.state);
@@ -8078,8 +8079,8 @@ test "a catalog update that waits for working subagents goes out when they go qu
 
         // The load ends while the subagent works, and the loop cannot take it.
         catalog.released.set(io);
-        var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+        var wake = [_]poll_fd.PollFd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
         catalog_update.drainWakeForTest(&fixture.state);
         catalog_update.sendLanded(&fixture.state, std.testing.allocator);
         try std.testing.expect(!sentConfigOptionUpdate(fixture.replies.items));
@@ -8165,8 +8166,8 @@ test "a catalog update that waits for working subagents goes out when they go qu
                 // The subagent ends after the loop's send looked, and its
                 // byte is gone, as when an earlier wait read it.
                 held.release();
-                var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-                try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+                var wake = [_]poll_fd.PollFd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+                try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
                 catalog_update.drainWakeForTest(&fixture.state);
                 try loopUntilConfigOptionUpdate(&fixture);
                 // The round at once ended the follow-up: the next wait reads input.
@@ -8236,8 +8237,8 @@ test "a session/load while subagents work keeps the catalog update for a load th
 
     // The load ends while the subagent works, so nothing takes it.
     catalog.released.set(io);
-    var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    var wake = [_]poll_fd.PollFd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     catalog_update.drainWakeForTest(&fixture.state);
     try std.testing.expect(fixture.state.capability_resolver.loadEnded());
 
@@ -8248,7 +8249,7 @@ test "a session/load while subagents work keeps the catalog update for a load th
     try std.testing.expect(fixture.state.catalog_follow_up != null);
 
     held.release();
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try loopUntilConfigOptionUpdate(&fixture);
     try std.testing.expect(std.mem.find(u8, fixture.replies.items, "test/later-model") != null);
 }
@@ -8387,14 +8388,14 @@ test "the Keychain read wakes the ACP request loop with one byte on its pipe whe
     defer fixture.deinit();
     try fixture.request(app_initialize_line);
     try fixture.keychain.awaitLoadStarted();
-    var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&wake, 0));
+    var wake = [_]poll_fd.PollFd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try poll_fd.poll(&wake, 0));
 
     fixture.keychain.release();
     fixture.awaitReadEnded();
     // The byte goes out just after the read says it ended.
     wake[0].revents = 0;
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
 }
 
 test "with no request after initialize, the ACP request loop takes the fx login when the Keychain read ends and starts the catalog load" {

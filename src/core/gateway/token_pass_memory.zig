@@ -412,7 +412,7 @@ fn savedPath(alloc: Allocator, home: []const u8) ![]u8 {
 
 fn permissionBits(path: []const u8) !u32 {
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false });
-    return @intCast(stat.permissions.toMode() & 0o777);
+    return @intCast(io_mod.permissionsMode(stat.permissions) & 0o777);
 }
 
 test "token pass memory: the file is written private to the user" {
@@ -444,7 +444,7 @@ test "token pass memory: a file an older fx left readable by others still loads 
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
     const older = try std.mem.concat(alloc, u8, &.{ "{\"teams\":{\"", first, "\":\"has_pass\"}}\n" });
     defer alloc.free(older);
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/" ++ file_name, .data = older, .flags = .{ .permissions = .fromMode(0o644) } });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/" ++ file_name, .data = older, .flags = .{ .permissions = io_mod.permissionsFromMode(0o644) } });
 
     try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, first).?);
     try save(alloc, home, second, .no_pass);

@@ -3239,7 +3239,7 @@ test "a pending key stops a bounded command source while it renders a record's m
     try tmp.dir.createDir(
         io_mod.getIo(),
         "session",
-        std.Io.File.Permissions.fromMode(0o700),
+        io_mod.permissionsFromMode(0o700),
     );
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
@@ -4240,7 +4240,7 @@ test "a Ctrl+O envelope scan fails when a page ends before a tag fits and before
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io, "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io, "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io, "session", .{ .iterate = true, .follow_symlinks = false });
     defer session_dir.close(io);
     const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
@@ -8028,7 +8028,7 @@ const CommandReaderFixture = struct {
         errdefer alloc.destroy(self);
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        try self.tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+        try self.tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
         try self.tmp.dir.createDirPath(io_mod.getIo(), "results");
         var session_dir = try self.tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
         defer session_dir.close(io_mod.getIo());
@@ -11885,7 +11885,7 @@ test "full projection keeps reading line across command completion when header s
     try tmp.dir.createDir(
         io_mod.getIo(),
         "session",
-        std.Io.File.Permissions.fromMode(0o700),
+        io_mod.permissionsFromMode(0o700),
     );
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
@@ -12090,7 +12090,7 @@ test "earlier 66k-line command does not starve later pinned command bookmark row
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
         .follow_symlinks = false,
@@ -12456,7 +12456,7 @@ test "full projection marks command line after deferred command gap" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
         .follow_symlinks = false,
@@ -12624,7 +12624,7 @@ test "full projection keeps reading line across command completion with >192 KiB
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
         .follow_symlinks = false,
@@ -12773,7 +12773,7 @@ test "full projection keeps wrapped command line intra-row across consolidation"
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
         .follow_symlinks = false,
@@ -12921,7 +12921,7 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
         .follow_symlinks = false,
@@ -13066,7 +13066,7 @@ test "viewport selector keeps pinned command line past row cap and refreshes pla
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
         .follow_symlinks = false,

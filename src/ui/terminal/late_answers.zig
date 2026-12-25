@@ -19,6 +19,7 @@
 //! the last owed answer, so later deliveries stay for the shell or the
 //! prompt.
 
+const poll_fd = @import("../../core/shared/poll_fd.zig");
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -44,7 +45,25 @@ const max_read_bytes = 4 * delivery_bytes;
 /// The mode fx ask holds while answers are owed: the terminal's own, with
 /// echo and line editing off, so an answer is neither echoed nor kept as a
 /// line. Signals stay on, so Ctrl+C and Ctrl+Z still work.
-pub fn quietMode(own: std.posix.termios) std.posix.termios {
+fn readFdWindows(fd: std.posix.fd_t, buffer: []u8) !usize {
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    return file.readStreaming(io_mod.getIo(), &.{buffer}) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => |e| e,
+    };
+}
+
+fn readFdPosix(fd: std.posix.fd_t, buffer: []u8) !usize {
+    return std.posix.read(fd, buffer);
+}
+
+const readFd = if (@import("builtin").target.os.tag == .windows) readFdWindows else readFdPosix;
+
+fn quietModeWindows(own: std.posix.termios) std.posix.termios {
+    return own;
+}
+
+fn quietModePosix(own: std.posix.termios) std.posix.termios {
     var quiet = own;
     quiet.lflag.ECHO = false;
     quiet.lflag.ICANON = false;
@@ -52,6 +71,8 @@ pub fn quietMode(own: std.posix.termios) std.posix.termios {
     quiet.cc[@backingInt(std.posix.V.TIME)] = 0;
     return quiet;
 }
+
+pub const quietMode = if (@import("builtin").target.os.tag == .windows) quietModeWindows else quietModePosix;
 
 /// How a read of the owed answers ended.
 pub const Outcome = enum {
@@ -155,11 +176,11 @@ pub const LateAnswers = struct {
                 if (read_past_deadline) return .timed_out;
                 read_past_deadline = true;
             }
-            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
             const polled = poll_once.pollOnce(&fds, @min(remaining_ms, poll_slice_ms)) catch return .hung_up;
             const ready = polled == .ready;
-            if (!ready or fds[0].revents & std.posix.POLL.IN == 0) {
-                if (ready and fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) return .hung_up;
+            if (!ready or fds[0].revents & poll_fd.POLL.IN == 0) {
+                if (ready and fds[0].revents & (poll_fd.POLL.HUP | poll_fd.POLL.ERR | poll_fd.POLL.NVAL) != 0) return .hung_up;
                 if (remaining_ms == 0 and polled != .interrupted) return .timed_out;
                 continue;
             }
@@ -201,7 +222,7 @@ pub const LateAnswers = struct {
 
     /// One read(2) of `fd` after a ready poll (`ready_read.afterReady`).
     fn readDelivery(fd: std.posix.fd_t, delivery: []u8) DeliveryRead {
-        return switch (ready_read.afterReady(std.posix.read(fd, delivery))) {
+        return switch (ready_read.afterReady(readFd(fd, delivery))) {
             .bytes => |n| .{ .bytes = n },
             .again => .again,
             .ended, .failed => .hung_up,
@@ -313,8 +334,8 @@ fn expectDroppedWhole(delivery: []const u8) !void {
     try testing.expectEqual(@as(usize, 0), result.answer_bytes);
     try testing.expectEqual(delivery.len, result.dropped_bytes);
     try testing.expect(answers.owed.plain_answer);
-    var fds_poll = [_]std.posix.pollfd{.{ .fd = fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds_poll, 0));
+    var fds_poll = [_]poll_fd.PollFd{.{ .fd = fds[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 0), try poll_fd.poll(&fds_poll, 0));
 }
 
 test "a cursor report forged inside pasted text is no answer: the paste is dropped whole and no byte of it stays" {
@@ -327,9 +348,9 @@ test "a cursor report forged inside a bracketed paste is no answer: the paste is
 
 /// Whether bytes wait unread in the pipe `fd`.
 fn hasUnread(fd: std.posix.fd_t) bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 0) catch return false;
-    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+    const ready = poll_fd.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & poll_fd.POLL.IN != 0;
 }
 
 test "an answer split across two deliveries is not taken, and the read gives up at its deadline" {
@@ -455,8 +476,8 @@ test "an answer that already waits when the quiet mode starts stays for the late
     raw.cc[@backingInt(std.posix.V.TIME)] = 0;
     try io_mod.tcsetattr(pty.slave, .NOW, raw);
     try writeAll(pty.master, cursor_answer);
-    var fds = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
-    try testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 1000));
+    var fds = [_]poll_fd.PollFd{.{ .fd = pty.slave, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try poll_fd.poll(&fds, 1000));
 
     try holdQuietMode(pty.slave, quietMode(own));
     var answers: LateAnswers = .{};
@@ -494,9 +515,9 @@ test "input that never stops ends the read soon after its deadline, and within a
             const chunk: [256]u8 = @splat('k');
             const started = io_mod.milliTimestamp();
             while (!done.load(.acquire) and io_mod.milliTimestamp() - started < 3_000) {
-                var out = [_]std.posix.pollfd{.{ .fd = write_fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                var out = [_]poll_fd.PollFd{.{ .fd = write_fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
                 // A failed poll only tries once more.
-                const ready = std.posix.poll(&out, 10) catch 0;
+                const ready = poll_fd.poll(&out, 10) catch 0;
                 if (ready == 0) continue;
                 if (std.c.write(write_fd, &chunk, chunk.len) <= 0) return;
             }

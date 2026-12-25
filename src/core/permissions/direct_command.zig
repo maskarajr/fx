@@ -868,12 +868,15 @@ fn deadlineExpired(cfg: command_runner.Config) bool {
 }
 
 fn signalGroup(group_id: ?std.posix.pid_t, force: bool) void {
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
-    const pid = group_id orelse return;
-    std.posix.kill(-pid, if (force) std.posix.SIG.KILL else std.posix.SIG.TERM) catch |err| switch (err) {
-        error.ProcessNotFound => {},
-        else => debug_trace.logf("core", "direct command signal failed err={s}", .{@errorName(err)}),
-    };
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return;
+    } else {
+        const pid = group_id orelse return;
+        std.posix.kill(-pid, if (force) std.posix.SIG.KILL else std.posix.SIG.TERM) catch |err| switch (err) {
+            error.ProcessNotFound => {},
+            else => debug_trace.logf("core", "direct command signal failed err={s}", .{@errorName(err)}),
+        };
+    }
 }
 
 fn closeChildPipes(child: *std.process.Child) void {
@@ -2055,9 +2058,16 @@ test "direct executor notifies process start and exit around child collection on
             self.exited_count += 1;
             if (self.started_pid) |pid| {
                 var status: c_int = 0;
-                const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-                if (rc == -1 and std.posix.errno(rc) == .CHILD) {
-                    self.child_reaped_before_exit_cb = true;
+                if (comptime builtin.target.os.tag == .windows) {
+                    const kernel = struct {
+                        extern "kernel32" fn WaitForSingleObject(handle: std.os.windows.HANDLE, ms: std.os.windows.DWORD) callconv(.winapi) std.os.windows.DWORD;
+                    };
+                    if (kernel.WaitForSingleObject(pid, 0) == 0) self.child_reaped_before_exit_cb = true;
+                } else {
+                    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+                    if (rc == -1 and std.posix.errno(rc) == .CHILD) {
+                        self.child_reaped_before_exit_cb = true;
+                    }
                 }
             }
         }

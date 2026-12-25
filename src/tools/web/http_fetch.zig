@@ -1,3 +1,4 @@
+const poll_fd = @import("../../core/shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -1487,7 +1488,10 @@ fn addressToPosix(address: IpAddress, storage: *PosixAddress) posix.socklen_t {
 /// exists where `socket` takes those flags, as std's own sockets are. macOS
 /// takes neither, so there `fcntl` sets both right after it opens.
 fn openSocket(family: posix.sa_family_t) !posix.fd_t {
-    const flags: u32 = posix.SOCK.STREAM | if (std.Io.Threaded.socket_flags_unsupported) 0 else posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
+    const flags: u32 = if (comptime builtin.target.os.tag == .windows)
+        posix.SOCK.STREAM
+    else
+        posix.SOCK.STREAM | if (std.Io.Threaded.socket_flags_unsupported) 0 else posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
     const fd = while (true) {
         const rc = posix.system.socket(family, flags, 0);
         switch (posix.errno(rc)) {
@@ -1703,17 +1707,17 @@ fn DeadlineWriter(comptime buffer_len: usize) type {
     };
 }
 
-const poll_in: i16 = if (builtin.target.os.tag == .windows) 0x0100 else posix.POLL.IN;
-const poll_out: i16 = if (builtin.target.os.tag == .windows) 0x0010 else posix.POLL.OUT;
-const poll_err: i16 = if (builtin.target.os.tag == .windows) 0x0001 else posix.POLL.ERR;
-const poll_hup: i16 = if (builtin.target.os.tag == .windows) 0x0002 else posix.POLL.HUP;
-const poll_nval: i16 = if (builtin.target.os.tag == .windows) 0x0004 else posix.POLL.NVAL;
+const poll_in: i16 = if (builtin.target.os.tag == .windows) 0x0100 else poll_fd.POLL.IN;
+const poll_out: i16 = if (builtin.target.os.tag == .windows) 0x0010 else poll_fd.POLL.OUT;
+const poll_err: i16 = if (builtin.target.os.tag == .windows) 0x0001 else poll_fd.POLL.ERR;
+const poll_hup: i16 = if (builtin.target.os.tag == .windows) 0x0002 else poll_fd.POLL.HUP;
+const poll_nval: i16 = if (builtin.target.os.tag == .windows) 0x0004 else poll_fd.POLL.NVAL;
 
 const PollFd = if (builtin.target.os.tag == .windows) extern struct {
     fd: posix.fd_t,
     events: i16,
     revents: i16,
-} else posix.pollfd;
+} else poll_fd.PollFd;
 
 const PollError = if (builtin.target.os.tag == .windows)
     error{ SystemResources, Interrupted, NetworkDown, Unexpected }
@@ -1983,7 +1987,7 @@ test "once a close saved, web_fetch's own connect holds before it connects, and 
         std.Thread.yield() catch {};
     }
     // No connection waits at the server while the connect holds.
-    var fds = [_]posix.pollfd{.{ .fd = server.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+    var fds = [_]poll_fd.PollFd{.{ .fd = server.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
     const pending_while_held = posix.system.poll(&fds, fds.len, 100);
     const returned_while_held = dialer.returned.load(.seq_cst);
     close_latch.resetForTest();

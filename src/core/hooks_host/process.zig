@@ -81,7 +81,7 @@ pub fn run(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = 0,
+        .pgid = io_mod.newProcessGroup(),
     }, .{ .owner = owner }) catch |err| switch (err) {
         error.TooManyChildren => return refuseFull(alloc, request.argv),
         else => return .{ .spawn_failed = try alloc.print("{s}: {f}", .{ request.argv[0], error_words.of(err) }) },

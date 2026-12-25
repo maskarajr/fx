@@ -174,13 +174,103 @@ const Tm = extern struct {
 
 extern "c" fn localtime_r(timer: *const std.c.time_t, result: *Tm) ?*Tm;
 
-/// The local zone in effect at `epoch_s`, or UTC when the C library cannot
-/// convert the time. WASI has no time zone data, so it reads UTC. The name
-/// borrows C library storage, so `local` copies it into its reading straight
-/// away.
+/// Windows time-zone conversion. Compiled only for Windows; other targets
+/// keep the C library path below and never reference these imports.
+const windows_zone = if (builtin.target.os.tag == .windows) struct {
+    const DWORD = std.os.windows.DWORD;
+    const BOOL = std.os.windows.BOOL;
+    const LONG = i32;
+    const WORD = u16;
+    const invalid_zone: DWORD = 0xffffffff;
+
+    const SystemTime = extern struct {
+        year: WORD,
+        month: WORD,
+        day_of_week: WORD,
+        day: WORD,
+        hour: WORD,
+        minute: WORD,
+        second: WORD,
+        milliseconds: WORD,
+    };
+
+    const FileTime = extern struct {
+        low: DWORD,
+        high: DWORD,
+    };
+
+    const TimeZoneInformation = extern struct {
+        bias: LONG,
+        standard_name: [32]u16,
+        standard_date: SystemTime,
+        standard_bias: LONG,
+        daylight_name: [32]u16,
+        daylight_date: SystemTime,
+        daylight_bias: LONG,
+    };
+
+    extern "kernel32" fn GetTimeZoneInformation(info: *TimeZoneInformation) callconv(.winapi) DWORD;
+    extern "kernel32" fn SystemTimeToFileTime(st: *const SystemTime, ft: *FileTime) callconv(.winapi) BOOL;
+    extern "kernel32" fn FileTimeToSystemTime(ft: *const FileTime, st: *SystemTime) callconv(.winapi) BOOL;
+    extern "kernel32" fn SystemTimeToTzSpecificLocalTime(
+        tzi: *const TimeZoneInformation,
+        universal: *const SystemTime,
+        local_time: *SystemTime,
+    ) callconv(.winapi) BOOL;
+
+    /// 100-nanosecond ticks from 1601-01-01 to the Unix epoch.
+    const unix_epoch_ticks: u64 = 11_644_473_600 * 10_000_000;
+
+    fn succeeded(value: BOOL) bool {
+        return @backingInt(value) != 0;
+    }
+
+    fn fileTimeFromEpoch(epoch_s: i64) ?FileTime {
+        if (epoch_s < 0) return null;
+        const ticks = unix_epoch_ticks + @as(u64, @intCast(epoch_s)) * 10_000_000;
+        return .{
+            .low = @truncate(ticks),
+            .high = @truncate(ticks >> 32),
+        };
+    }
+
+    fn epochFromSystemTime(st: SystemTime) ?i64 {
+        var ft: FileTime = undefined;
+        if (!succeeded(SystemTimeToFileTime(&st, &ft))) return null;
+        const ticks = (@as(u64, ft.high) << 32) | ft.low;
+        if (ticks < unix_epoch_ticks) return null;
+        return @intCast((ticks - unix_epoch_ticks) / 10_000_000);
+    }
+
+    /// Offset of the system zone at `epoch_s`. The name stays empty so the
+    /// reading prints `+HHMM`; Windows zone names are long localized strings,
+    /// not the short abbreviations the C library returns.
+    pub fn at(epoch_s: i64) Zone {
+        var info: TimeZoneInformation = std.mem.zeroes(TimeZoneInformation);
+        if (GetTimeZoneInformation(&info) == invalid_zone) return .utc;
+        const utc_ft = fileTimeFromEpoch(epoch_s) orelse return .utc;
+        var utc_st: SystemTime = undefined;
+        if (!succeeded(FileTimeToSystemTime(&utc_ft, &utc_st))) return .utc;
+        var local_st: SystemTime = undefined;
+        if (!succeeded(SystemTimeToTzSpecificLocalTime(&info, &utc_st, &local_st))) return .utc;
+        const local_epoch = epochFromSystemTime(local_st) orelse return .utc;
+        const offset_s = std.math.cast(i32, local_epoch - epoch_s) orelse return .utc;
+        return .{ .offset_s = offset_s, .name = "" };
+    }
+} else struct {
+    pub fn at(_: i64) Zone {
+        return .utc;
+    }
+};
+
+/// The local zone in effect at `epoch_s`, or UTC when it cannot be read.
+/// WASI has no time zone data, so it reads UTC. macOS and Linux ask the C
+/// library, and the name borrows C library storage, so `local` copies it
+/// into its reading straight away. Windows asks the system time zone.
 fn localZoneAt(epoch_s: i64) Zone {
     if (builtin.is_test) return test_zone;
-    if (!builtin.link_libc or builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return .utc;
+    if (comptime builtin.target.os.tag == .windows) return windows_zone.at(epoch_s);
+    if (!builtin.link_libc or builtin.target.os.tag == .wasi) return .utc;
     const timer = std.math.cast(std.c.time_t, epoch_s) orelse return .utc;
     var tm: Tm = undefined;
     if (localtime_r(&timer, &tm) == null) return .utc;
@@ -220,6 +310,31 @@ test "local time falls back to UTC when the zone cannot apply" {
     try std.testing.expect(inZone(max_timestamp_ms + 1, .utc) == null);
     try std.testing.expect(local(-1) == null);
     try std.testing.expect(local(max_timestamp_ms + 1) == null);
+}
+
+test "windows system zone offset matches the system time zone" {
+    if (comptime builtin.target.os.tag != .windows) return;
+    const epoch_s: i64 = 1_704_164_645;
+    const zone = windows_zone.at(epoch_s);
+    try std.testing.expect(zone.offset_s > -std.time.s_per_day);
+    try std.testing.expect(zone.offset_s < std.time.s_per_day);
+    try std.testing.expectEqualStrings("", zone.name);
+
+    const script = try std.testing.allocator.print(
+        "$utc = [datetime]::new(1970,1,1,0,0,0,[datetimekind]::Utc).AddSeconds({d}); [int][TimeZoneInfo]::Local.GetUtcOffset($utc).TotalSeconds",
+        .{epoch_s},
+    );
+    defer std.testing.allocator.free(script);
+    const result = try std.process.run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ "powershell", "-NoProfile", "-Command", script },
+        .stdout_limit = .limited(64),
+        .stderr_limit = .limited(1024),
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    const reported = std.mem.trim(u8, result.stdout, " \t\r\n");
+    const expected = try std.fmt.parseInt(i32, reported, 10);
+    try std.testing.expectEqual(expected, zone.offset_s);
 }
 
 test "local time shows a zone without a plain name as its offset" {

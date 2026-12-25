@@ -22,6 +22,7 @@
 //! the same path to take it; that process checks, after it took the lock,
 //! that the path still names the file it locked, and tries again if not.
 
+const io_mod = @import("../shared/io.zig");
 const std = @import("std");
 const contact_mod = @import("contact.zig");
 
@@ -46,7 +47,7 @@ const name_buffer_bytes = contact_mod.max_id_bytes + temp_suffix.len;
 /// Opens the contacts folder in `home`, the fx home, making it private to
 /// the user when it is new. The caller closes it.
 pub fn openFolder(io: Io, home: Io.Dir) !Io.Dir {
-    return home.createDirPathOpen(io, folder_name, .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
+    return home.createDirPathOpen(io, folder_name, .{ .open_options = .{ .iterate = true }, .permissions = io_mod.permissionsFromMode(0o700) });
 }
 
 /// The name of this computer, as records name it, in `buf`.
@@ -83,7 +84,7 @@ pub const Offer = struct {
         const lock_name = fileName(&name_buf, id, lock_suffix);
         var attempt: usize = 0;
         while (attempt < max_take_attempts) : (attempt += 1) {
-            const file = try dir.createFile(io, lock_name, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+            const file = try dir.createFile(io, lock_name, .{ .read = true, .truncate = false, .permissions = io_mod.permissionsFromMode(0o600) });
             if (!(try lockOrClose(io, file))) return error.Busy;
             // A reader that found the file stale may have removed it between
             // the create and the lock; the lock is then on a file no one else
@@ -115,7 +116,7 @@ pub const Offer = struct {
         const temp_name = fileName(&temp_buf, self.chatId(), temp_suffix);
         const record_name = fileName(&record_buf, self.chatId(), record_suffix);
         {
-            const temp = try dir.createFile(io, temp_name, .{ .permissions = .fromMode(0o600) });
+            const temp = try dir.createFile(io, temp_name, .{ .permissions = io_mod.permissionsFromMode(0o600) });
             defer temp.close(io);
             try temp.writeStreamingAll(io, record.written());
         }

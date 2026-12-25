@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const jwt_claims = @import("jwt_claims.zig");
@@ -349,7 +350,7 @@ pub fn runLogin(
     url_opener: host.UrlOpener,
 ) !void {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login codex with stdin hung up and stdout captured prints no address and makes no request").
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinFd(), io_mod.stdoutFd());
     var runtime: login_flow.SignInRuntime = .{};
     defer {
         // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
@@ -366,7 +367,7 @@ pub fn runLogin(
     try writeStdout("Open this URL to sign in with Codex:\n");
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
-    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(io_mod.stdinFd())) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -374,7 +375,7 @@ pub fn runLogin(
     while (true) {
         switch (runtime.pollTransition(alloc)) {
             .none => {
-                try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+                try login_flow.failIfTerminalHungUp(io_mod.stdinFd(), io_mod.stdoutFd());
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
             .succeeded => |completion| {
@@ -854,7 +855,7 @@ fn queryValueAlloc(alloc: Allocator, query: []const u8, key: []const u8) ![]u8 {
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(io_mod.stdoutFd(), err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -1569,8 +1570,8 @@ fn testBrowserGet(port: u16, target: []const u8) !std.Io.net.Stream {
 /// closed the connection. It gives up after 5 s without a byte, so a page
 /// that never comes fails the test instead of hanging it.
 fn testBrowserReply(stream: std.Io.net.Stream, out: []u8) []const u8 {
-    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    if ((std.posix.poll(&fds, 5000) catch 0) == 0) return out[0..0];
+    var fds = [_]poll_fd.PollFd{.{ .fd = stream.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+    if ((poll_fd.poll(&fds, 5000) catch 0) == 0) return out[0..0];
     var in: [512]u8 = undefined;
     var reader = stream.reader(io_mod.getIo(), &in);
     const got = reader.interface.readSliceShort(out) catch 0;

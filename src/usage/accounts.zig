@@ -5,6 +5,7 @@
 //! report states and the refresh rules;
 //! `tests/tla/usage/ConnectedAccounts.tla` models them.
 
+const io_mod = @import("../core/shared/io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const usage = @import("usage.zig");
@@ -354,7 +355,7 @@ fn allFour() Connections {
 }
 
 fn testHome(tmp: *std.testing.TmpDir) ![:0]u8 {
-    try tmp.dir.createDir(testing.io, ".fx", .fromMode(0o700));
+    try tmp.dir.createDir(testing.io, ".fx", io_mod.permissionsFromMode(0o700));
     return tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
 }
 

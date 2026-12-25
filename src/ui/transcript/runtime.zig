@@ -3400,7 +3400,7 @@ test "synchronous full transcript paint keeps pinned command line past row cap" 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
         .follow_symlinks = false,
@@ -6470,7 +6470,7 @@ pub const TranscriptRuntime = struct {
     /// TUI uses `.closed` so partial words and live rewrapping show immediately;
     /// `fx ask` uses `.open` to preserve its decided wrap hold.
     tail_last_line: render_engine.transcript_blocks.LastLine = .closed,
-    stdout_file: std.Io.File = std.Io.File.stdout(),
+    stdout_file: std.Io.File = if (@import("builtin").target.os.tag == .windows) undefined else std.Io.File.stdout(),
     test_frame_sink: if (@import("builtin").is_test) ?render_engine.terminal_diff.FrameSink else void = if (@import("builtin").is_test) null else {},
     /// Plants the bug the resumed fill's busy-frame law must catch: every
     /// recovering frame defers, writes no row, flips a mark in the area's

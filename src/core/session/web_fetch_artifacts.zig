@@ -378,7 +378,7 @@ fn ensureManagedDir(parent: std.Io.Dir, child_name: []const u8) !std.Io.Dir {
             else => return err,
         };
         errdefer child.close(zio);
-        child.setPermissions(zio, std.Io.File.Permissions.fromMode(0o700)) catch
+        io_mod.setDirectoryMode(child, zio, 0o700) catch
             return error.CorruptArtifactStore;
         const stat = try child.stat(zio);
         if (stat.kind != .directory or io_mod.statModeBits(stat) & 0o777 != 0o700) {

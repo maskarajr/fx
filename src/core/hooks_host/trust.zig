@@ -372,7 +372,7 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
     defer file.close(io);
     const stat = opened.stat;
 
-    if (stat.permissions.toMode() & group_or_other_write != 0) {
+    if (io_mod.permissionsMode(stat.permissions) & group_or_other_write != 0) {
         debug_trace.logf("hooks", "refused to read {s}: group or others can write it", .{file_path});
         return error.TrustFileUnsafe;
     }
@@ -537,7 +537,7 @@ fn createTemp(alloc: std.mem.Allocator, io: std.Io, file_path: []const u8) !Temp
         const name = try fmt_rt.allocPrint(alloc, "{s}.tmp.{s}", .{ file_path, suffix });
         if (std.Io.Dir.createFileAbsolute(io, name, .{
             .exclusive = true,
-            .permissions = std.Io.File.Permissions.fromMode(private_file_mode),
+            .permissions = io_mod.permissionsFromMode(private_file_mode),
         })) |file| {
             return .{ .name = name, .file = file };
         } else |err| {
@@ -684,7 +684,7 @@ pub fn hex(value: Hash) HashHex {
 /// Writes a fixture file that load accepts: mode 0600.
 fn writeFixture(alloc: std.mem.Allocator, file_path: []const u8, text: []const u8) !void {
     try io_mod.writeFileAtomic(alloc, file_path, text);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, io_mod.permissionsFromMode(0o600), .{});
 }
 
 /// A temp folder and the trust file path inside it, for one test.
@@ -737,7 +737,7 @@ test "a saved store loads back with its mode, its folders, its approvals, and it
     try save(alloc, fixture.file_path, &store);
 
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), fixture.file_path, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
 
     var loaded = try load(alloc, fixture.file_path);
     defer loaded.deinit(alloc);
@@ -829,7 +829,7 @@ test "a trust file others can write is refused" {
     defer fixture.deinit(alloc);
 
     try writeFixture(alloc, fixture.file_path, "{\"version\":1,\"trusted\":[]}");
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), fixture.file_path, std.Io.File.Permissions.fromMode(0o664), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), fixture.file_path, io_mod.permissionsFromMode(0o664), .{});
     try std.testing.expectError(error.TrustFileUnsafe, load(alloc, fixture.file_path));
 }
 

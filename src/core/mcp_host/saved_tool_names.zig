@@ -132,7 +132,7 @@ pub fn read(alloc: Allocator, dir: []const u8, key: Key) !?[][]u8 {
     };
     defer file.close(io);
     const stat = try file.stat(io);
-    if (stat.kind != .file or stat.nlink != 1 or (stat.permissions.toMode() & 0o077) != 0 or stat.size > max_file_bytes) return error.InvalidNames;
+    if (stat.kind != .file or stat.nlink != 1 or (io_mod.permissionsMode(stat.permissions) & 0o077) != 0 or stat.size > max_file_bytes) return error.InvalidNames;
     const bytes = try io_mod.readFileToEnd(alloc, &file, max_file_bytes);
     defer alloc.free(bytes);
     return try decode(alloc, bytes);
@@ -151,7 +151,7 @@ pub fn write(alloc: Allocator, dir: []const u8, key: Key, names: []const []const
     // the directory fsync inside durableReplaceVerified fails with EBADF.
     var folder = try std.Io.Dir.openDirAbsolute(io, dir, .{ .follow_symlinks = false, .iterate = true });
     defer folder.close(io);
-    try folder.setPermissions(io, .fromMode(0o700));
+    try io_mod.setDirectoryMode(folder, io, 0o700);
     var name_buf: [@typeInfo(Key).array.len + ".json".len]u8 = undefined;
     const name = std.mem.print(&name_buf, "{s}.json", .{key}) catch unreachable;
     var verified: io_mod.VerifiedDir = .{ .dir = folder };
@@ -224,7 +224,7 @@ test "written names are private and read back, and a file others can read is ref
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var file = try std.Io.Dir.openFileAbsolute(io, try filePath(&buf, dir, key), .{});
     try testing.expectEqual(@as(u32, 0), (try file.stat(io)).permissions.toMode() & 0o077);
-    try file.setPermissions(io, .fromMode(0o644));
+    try file.setPermissions(io, io_mod.permissionsFromMode(0o644));
     file.close(io);
     try testing.expectError(error.InvalidNames, read(alloc, dir, key));
 }

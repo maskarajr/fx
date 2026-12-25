@@ -948,9 +948,9 @@ test "catalog fingerprint detects event appends and child directory permissions"
     try std.testing.expect(!std.mem.eql(u8, &first, &appended));
     var child = try tmp.dir.openDir(std.testing.io, "session/subagent", .{ .iterate = true });
     defer child.close(std.testing.io);
-    try child.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirectoryMode(child, std.testing.io, 0o700);
     const private = (try fingerprint(tmp.dir, "session")).?;
-    try child.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o755));
+    try io_mod.setDirectoryMode(child, std.testing.io, 0o755);
     const changed = (try fingerprint(tmp.dir, "session")).?;
     try std.testing.expect(!std.mem.eql(u8, &private, &changed));
 }

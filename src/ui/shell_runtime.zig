@@ -1,3 +1,4 @@
+const poll_fd = @import("../core/shared/poll_fd.zig");
 const std = @import("std");
 const activity_runtime = @import("../core/output/activity_runtime.zig");
 const builtin = @import("builtin");
@@ -81,7 +82,13 @@ const queued_bytes_request: c_int = switch (builtin.target.os.tag) {
 };
 
 /// How many bytes wait to be read on the tty `fd`.
+fn queuedInputBytesWindows(fd: std.posix.fd_t) error{QueueUnreadable}!usize {
+    _ = fd;
+    return 0;
+}
+
 pub fn queuedInputBytes(fd: std.posix.fd_t) error{QueueUnreadable}!usize {
+    if (comptime builtin.target.os.tag == .windows) return queuedInputBytesWindows(fd);
     var queued: c_int = 0;
     if (std.c.ioctl(fd, queued_bytes_request, &queued) != 0 or queued < 0) return error.QueueUnreadable;
     return @intCast(queued);
@@ -110,10 +117,10 @@ fn drainNonblockingPipe(fd: std.posix.fd_t) void {
 
 fn pollResultFromRevents(revents: i16) PollResult {
     return .{
-        .readable = (revents & std.posix.POLL.IN) != 0,
-        .hung_up = (revents & std.posix.POLL.HUP) != 0,
+        .readable = (revents & poll_fd.POLL.IN) != 0,
+        .hung_up = (revents & poll_fd.POLL.HUP) != 0,
         // macOS sets POLLNVAL when session teardown revokes the tty (`tests/tla/terminal_hangup/TerminalHangup.tla` `NoSpin`).
-        .has_error = (revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0,
+        .has_error = (revents & (poll_fd.POLL.ERR | poll_fd.POLL.NVAL)) != 0,
     };
 }
 
@@ -145,7 +152,7 @@ const cursor_probe_late_bytes = 256;
 const cursor_probe_window_bytes = 32;
 
 pub const TerminalState = struct {
-    stdin_fd: std.posix.fd_t = if (builtin.target.os.tag == .windows) @ptrFromInt(1) else std.posix.STDIN_FILENO,
+    stdin_fd: std.posix.fd_t = if (builtin.target.os.tag == .windows) @ptrFromInt(1) else io_mod.stdinFd(),
     original_termios: std.posix.termios = undefined,
     raw_enabled: bool = false,
     alternate_screen_owner: AlternateScreenOwner = .none,
@@ -164,7 +171,7 @@ pub const TerminalState = struct {
     /// is still owed (`transcript_io.OwedBytes`); without it they write to
     /// stdout themselves.
     tty_writer: ?TtyWriter = null,
-    resize_wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+    resize_wake_pipe: [2]std.posix.fd_t = .{ io_mod.invalidFd(), io_mod.invalidFd() },
     /// The keys typed before raw mode turned on that `read` has not
     /// returned yet (`cooked_typeahead.zig`).
     typeahead: cooked_typeahead.Typeahead = .{},
@@ -206,7 +213,7 @@ pub const TerminalState = struct {
         }
         // A terminal that hung up before startup ends the launch quietly
         // (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
-        try terminal_hangup.requireTerminals(self.stdin_fd, std.posix.STDOUT_FILENO);
+        try terminal_hangup.requireTerminals(self.stdin_fd, io_mod.stdoutFd());
         // The session draws with cursor movement, which TERM=dumb lacks.
         if (terminal_env.dumbTerminal()) return error.DumbTerminal;
     }
@@ -325,13 +332,13 @@ pub const TerminalState = struct {
     pub fn installResizeSignal(self: *TerminalState, handler: ResizeHandler) void {
         if (!supports_resize_signal) return;
 
-        if (self.resize_wake_pipe[0] < 0) {
-            self.resize_wake_pipe = std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true }) catch |err| blk: {
+        if (io_mod.fdMissing(self.resize_wake_pipe[0])) {
+            self.resize_wake_pipe = io_mod.pipePair() catch |err| blk: {
                 debug_trace.logf("resize", "resize_wake_pipe_failed err={s} fallback=poll_timeout", .{@errorName(err)});
                 break :blk .{ -1, -1 };
             };
         }
-        if (self.resize_wake_pipe[1] >= 0) {
+        if (!io_mod.fdMissing(self.resize_wake_pipe[1])) {
             resize_wake_write_fd.store(self.resize_wake_pipe[1], .release);
         }
 
@@ -732,22 +739,22 @@ pub const TerminalState = struct {
         // Type-ahead bytes that wait in fx, not in the tty, are input too.
         if (self.typeahead.waiting()) return .{ .readable = true };
         const wake_fd = self.resize_wake_pipe[0];
-        if (wake_fd < 0) return self.pollStdin(timeout_ms);
+        if (io_mod.fdMissing(wake_fd)) return self.pollStdin(timeout_ms);
 
-        var fds = [_]std.posix.pollfd{
+        var fds = [_]poll_fd.PollFd{
             .{
                 .fd = self.stdin_fd,
-                .events = std.posix.POLL.IN,
+                .events = poll_fd.POLL.IN,
                 .revents = 0,
             },
             .{
                 .fd = wake_fd,
-                .events = std.posix.POLL.IN,
+                .events = poll_fd.POLL.IN,
                 .revents = 0,
             },
         };
         if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
-        if ((fds[1].revents & std.posix.POLL.IN) != 0) {
+        if ((fds[1].revents & poll_fd.POLL.IN) != 0) {
             drainNonblockingPipe(wake_fd);
         }
         // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
@@ -762,14 +769,14 @@ pub const TerminalState = struct {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
         if (self.typeahead.waiting()) return .{ .readable = true };
         const wake_fd = self.resize_wake_pipe[0];
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = self.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        var fds = [_]poll_fd.PollFd{
+            .{ .fd = self.stdin_fd, .events = poll_fd.POLL.IN, .revents = 0 },
             // poll skips a negative descriptor.
-            .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = output, .events = std.posix.POLL.OUT, .revents = 0 },
+            .{ .fd = wake_fd, .events = poll_fd.POLL.IN, .revents = 0 },
+            .{ .fd = output, .events = poll_fd.POLL.OUT, .revents = 0 },
         };
         if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
-        if (wake_fd >= 0 and (fds[1].revents & std.posix.POLL.IN) != 0) {
+        if (!io_mod.fdMissing(wake_fd) and (fds[1].revents & poll_fd.POLL.IN) != 0) {
             drainNonblockingPipe(wake_fd);
         }
         // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
@@ -779,9 +786,9 @@ pub const TerminalState = struct {
     }
 
     fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {
-        var fds = [_]std.posix.pollfd{.{
+        var fds = [_]poll_fd.PollFd{.{
             .fd = self.stdin_fd,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
         if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
@@ -1076,13 +1083,13 @@ test "enableRawMode preserves already queued input" {
     try terminal.enableRawMode();
     defer terminal.disableRawMode();
 
-    var fds = [_]std.posix.pollfd{.{
+    var fds = [_]poll_fd.PollFd{.{
         .fd = pty.slave,
-        .events = std.posix.POLL.IN,
+        .events = poll_fd.POLL.IN,
         .revents = 0,
     }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 100));
-    try std.testing.expect((fds[0].revents & std.posix.POLL.IN) != 0);
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&fds, 100));
+    try std.testing.expect((fds[0].revents & poll_fd.POLL.IN) != 0);
 
     var buf: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), try std.posix.read(pty.slave, &buf));
@@ -1117,13 +1124,13 @@ test "enableRawMode preserves carriage return input" {
         .flags = .{ .nonblocking = false },
     }).writeStreamingAll(io_mod.getIo(), &enter);
 
-    var fds = [_]std.posix.pollfd{.{
+    var fds = [_]poll_fd.PollFd{.{
         .fd = pty.slave,
-        .events = std.posix.POLL.IN,
+        .events = poll_fd.POLL.IN,
         .revents = 0,
     }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 100));
-    try std.testing.expect((fds[0].revents & std.posix.POLL.IN) != 0);
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&fds, 100));
+    try std.testing.expect((fds[0].revents & poll_fd.POLL.IN) != 0);
 
     var buf: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), try std.posix.read(pty.slave, &buf));
@@ -1155,8 +1162,8 @@ fn writeTestBytes(fd: std.posix.fd_t, bytes: []const u8) !void {
 
 /// Waits until `fd` has input, as a terminal's key reaches its tty.
 fn waitTestInput(fd: std.posix.fd_t) !void {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 5_000));
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&fds, 5_000));
 }
 
 test "lines typed before raw mode read as one paste that sends nothing, and keys typed after it read as they came" {
@@ -1370,8 +1377,8 @@ fn writeTestByte(fd: std.posix.fd_t, byte: u8) !void {
 }
 
 fn testByteWaits(fd: std.posix.fd_t) !bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    return try std.posix.poll(&fds, 0) == 1;
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+    return try poll_fd.poll(&fds, 0) == 1;
 }
 
 test "the startup cursor query reads a reply that waited past its deadline" {
@@ -1839,8 +1846,8 @@ pub const test_winch = if (builtin.is_test) struct {
     pub fn awaitWakeDrained(wake_fd: std.posix.fd_t, timeout_ms: i64) bool {
         const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
         while (true) {
-            var fds = [_]std.posix.pollfd{.{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = std.posix.poll(&fds, 0) catch return false;
+            var fds = [_]poll_fd.PollFd{.{ .fd = wake_fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+            const ready = poll_fd.poll(&fds, 0) catch return false;
             if (ready == 0) return true;
             if (io_mod.milliTimestamp() >= deadline_ms) return false;
             // A failed yield only spins once more; the deadline still ends the wait.
@@ -2087,8 +2094,8 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
         // At the deadline the poll does not wait, so a result that came in
         // time still counts.
         const left_ms = std.math.clamp(deadline_ms - io_mod.awakeMilliTimestamp(), 0, result_wait_ms);
-        var fds = [_]std.posix.pollfd{.{ .fd = res_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = try std.posix.poll(&fds, @intCast(left_ms));
+        var fds = [_]poll_fd.PollFd{.{ .fd = res_pipe[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+        const ready = try poll_fd.poll(&fds, @intCast(left_ms));
         if (ready == 0) {
             timed_out = true;
             break;

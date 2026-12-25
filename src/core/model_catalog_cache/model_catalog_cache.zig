@@ -221,7 +221,7 @@ pub fn read(alloc: Allocator, home: []const u8, name: []const u8) !?std.ArrayLis
     };
     defer file.close(io);
     const stat = try file.stat(io);
-    if (stat.kind != .file or stat.nlink != 1 or (stat.permissions.toMode() & 0o077) != 0 or stat.size > max_file_bytes) return error.InvalidCopy;
+    if (stat.kind != .file or stat.nlink != 1 or (io_mod.permissionsMode(stat.permissions) & 0o077) != 0 or stat.size > max_file_bytes) return error.InvalidCopy;
     const bytes = try io_mod.readFileToEnd(alloc, &file, max_file_bytes);
     defer alloc.free(bytes);
     return try decode(alloc, bytes);
@@ -421,7 +421,7 @@ const TestHome = struct {
 
     fn mode(self: *const TestHome, sub_path: []const u8) !u32 {
         const stat = try self.tmp.dir.statFile(io_mod.getIo(), sub_path, .{ .follow_symlinks = false });
-        return stat.permissions.toMode() & 0o777;
+        return io_mod.permissionsMode(stat.permissions) & 0o777;
     }
 };
 
@@ -445,7 +445,7 @@ test "a written catalog copy is private and reads back, and a copy others can re
 
     const io = io_mod.getIo();
     var file = try home.tmp.dir.openFile(io, ".fx/model-catalog/copy.json", .{});
-    try file.setPermissions(io, .fromMode(0o644));
+    try file.setPermissions(io, io_mod.permissionsFromMode(0o644));
     file.close(io);
     try testing.expectError(error.InvalidCopy, read(alloc, home.path, TestHome.copy_name));
 }
@@ -484,7 +484,7 @@ test "a catalog copy is never read through a symlinked copy folder or fx folder"
     try home.writeCopy(alloc);
     const io = io_mod.getIo();
     try home.tmp.dir.rename(".fx", home.tmp.dir, "elsewhere", io);
-    try home.tmp.dir.createDir(io, ".fx", .fromMode(0o700));
+    try home.tmp.dir.createDir(io, ".fx", io_mod.permissionsFromMode(0o700));
 
     home.tmp.dir.symLink(io, "../elsewhere/model-catalog", ".fx/model-catalog", .{ .is_directory = true }) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,

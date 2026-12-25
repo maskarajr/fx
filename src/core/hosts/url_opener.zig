@@ -21,6 +21,7 @@ fn openUrlForHost(_: ?*anyopaque, alloc: Allocator, url: []const u8) host.UrlOpe
 }
 
 fn openUrl(alloc: Allocator, url: []const u8) Allocator.Error!bool {
+    if (comptime builtin.target.os.tag == .windows) return shellExecuteUrl(alloc, url);
     return launchUrl(alloc, url, builtin.target.os.tag, .{}) == .opened;
 }
 
@@ -75,6 +76,49 @@ fn launchUrl(
     return .failed;
 }
 
+/// `ShellExecuteW` reports failure as a code of 32 or less.
+fn shellExecuteSucceeded(code: usize) bool {
+    return code > 32;
+}
+
+const windows_shell_execute = if (builtin.target.os.tag == .windows) struct {
+    const show_normal: i32 = 1;
+
+    extern "shell32" fn ShellExecuteW(
+        hwnd: ?*anyopaque,
+        operation: [*:0]const u16,
+        file: [*:0]const u16,
+        parameters: ?[*:0]const u16,
+        directory: ?[*:0]const u16,
+        show: i32,
+    ) callconv(.winapi) usize;
+
+    pub fn open(alloc: Allocator, url: []const u8) Allocator.Error!bool {
+        if (url.len == 0 or std.mem.findScalar(u8, url, 0) != null) return false;
+        const file = std.unicode.wtf8ToWtf16LeAllocZ(alloc, url) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidWtf8 => return false,
+        };
+        defer alloc.free(file);
+        const operation = std.unicode.wtf8ToWtf16LeStringLiteral("open");
+        const code = ShellExecuteW(null, operation, file.ptr, null, null, show_normal);
+        if (!shellExecuteSucceeded(code)) {
+            debug_trace.logf("core", "url opener shell execute failed code={d}", .{code});
+            return false;
+        }
+        return true;
+    }
+} else struct {
+    pub fn open(_: Allocator, _: []const u8) Allocator.Error!bool {
+        return false;
+    }
+};
+
+fn shellExecuteUrl(alloc: Allocator, url: []const u8) Allocator.Error!bool {
+    if (comptime builtin.target.os.tag != .windows) return false;
+    return windows_shell_execute.open(alloc, url);
+}
+
 fn logUnsuccessfulTerm(term: std.process.Child.Term) void {
     switch (term) {
         .exited => |code| debug_trace.logf("core", "url opener unsuccessful term=exited exit_code={d}", .{code}),
@@ -118,6 +162,15 @@ test "url opener selects the platform launcher argv" {
     defer linux.deinit(alloc);
     try std.testing.expectEqual(LaunchOutcome.opened, launchUrl(alloc, "http://localhost:3000", .linux, linux.launcher()));
     try std.testing.expectEqualStrings("xdg-open http://localhost:3000", linux.argv_joined.items);
+}
+
+test "shell execute treats codes above 32 as opened" {
+    try std.testing.expect(shellExecuteSucceeded(33));
+    try std.testing.expect(shellExecuteSucceeded(42));
+    try std.testing.expect(!shellExecuteSucceeded(0));
+    try std.testing.expect(!shellExecuteSucceeded(2));
+    try std.testing.expect(!shellExecuteSucceeded(31));
+    try std.testing.expect(!shellExecuteSucceeded(32));
 }
 
 test "url opener reports unsupported platforms without launching" {

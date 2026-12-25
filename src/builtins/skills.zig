@@ -585,7 +585,7 @@ fn runClone(alloc: Allocator, argv: []const []const u8, stop: InstallStop) !std.
         .stdin = .ignore,
         .stderr = .pipe,
         .stdout = .pipe,
-        .pgid = 0,
+        .pgid = io_mod.newProcessGroup(),
     }, .{});
     var child = spawned.child;
     // A clone left running is stopped with its group and killed while it is

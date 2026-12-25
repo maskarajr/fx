@@ -5,6 +5,7 @@
 //! the CLI commands, sign-in, and MCP prompts ask it, so it imports nothing
 //! from the screen.
 
+const poll_fd = @import("poll_fd.zig");
 const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("io.zig");
@@ -42,7 +43,12 @@ pub fn isNullDevice(fd: std.posix.fd_t) bool {
 
 /// The device number of an open descriptor. Zig's std has no libc stat
 /// structure on Linux, so Linux asks statx for the device numbers.
-fn fdDeviceNumber(fd: std.posix.fd_t) ?u64 {
+fn fdDeviceNumberWindows(fd: std.posix.fd_t) ?u64 {
+    _ = fd;
+    return null;
+}
+
+fn fdDeviceNumberPosix(fd: std.posix.fd_t) ?u64 {
     if (comptime builtin.target.os.tag == .linux) {
         var buf = std.mem.zeroes(std.os.linux.Statx);
         const flags = std.os.linux.AT.EMPTY_PATH;
@@ -55,7 +61,12 @@ fn fdDeviceNumber(fd: std.posix.fd_t) ?u64 {
 }
 
 /// The device number of a path, followed through symbolic links.
-fn pathDeviceNumber(path: [*:0]const u8) ?u64 {
+fn pathDeviceNumberWindows(path: [*:0]const u8) ?u64 {
+    _ = path;
+    return null;
+}
+
+fn pathDeviceNumberPosix(path: [*:0]const u8) ?u64 {
     if (comptime builtin.target.os.tag == .linux) {
         var buf = std.mem.zeroes(std.os.linux.Statx);
         if (std.os.linux.errno(std.os.linux.statx(std.os.linux.AT.FDCWD, path, 0, std.os.linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return null;
@@ -73,7 +84,12 @@ fn linuxDeviceNumber(major: u32, minor: u32) u64 {
 /// The file mode (`st_mode`) of an open descriptor, from a raw stat. Zig's
 /// `File.stat` panics on a revoked descriptor's EBADF in Debug, so this reports
 /// a failed stat as null instead.
-fn fdMode(fd: std.posix.fd_t) ?u32 {
+fn fdModeWindows(fd: std.posix.fd_t) ?u32 {
+    _ = fd;
+    return null;
+}
+
+fn fdModePosix(fd: std.posix.fd_t) ?u32 {
     if (comptime builtin.target.os.tag == .linux) {
         var buf = std.mem.zeroes(std.os.linux.Statx);
         const flags = std.os.linux.AT.EMPTY_PATH;
@@ -84,6 +100,10 @@ fn fdMode(fd: std.posix.fd_t) ?u32 {
     if (std.c.fstat(fd, &st) != 0) return null;
     return @as(u32, st.mode);
 }
+
+const fdDeviceNumber = if (builtin.target.os.tag == .windows) fdDeviceNumberWindows else fdDeviceNumberPosix;
+const pathDeviceNumber = if (builtin.target.os.tag == .windows) pathDeviceNumberWindows else pathDeviceNumberPosix;
+const fdMode = if (builtin.target.os.tag == .windows) fdModeWindows else fdModePosix;
 
 const file_type_mask: u32 = 0o170000;
 const character_device_type: u32 = 0o020000;
@@ -110,7 +130,13 @@ pub fn terminalGone(fd: std.posix.fd_t, err: anyerror) bool {
 /// Whether `fd` hung up, as `terminalGone` decides, for input that ended or
 /// polled a hang-up with no read error. Such input is not an EIO, so a
 /// descriptor that is not a terminal is not gone from it alone.
-fn goneCheck(fd: std.posix.fd_t, eio_failure: bool) bool {
+fn goneCheckWindows(fd: std.posix.fd_t, eio_failure: bool) bool {
+    _ = fd;
+    _ = eio_failure;
+    return false;
+}
+
+fn goneCheckPosix(fd: std.posix.fd_t, eio_failure: bool) bool {
     if (comptime builtin.target.os.tag == .wasi) return false;
     // A descriptor that cannot be stat'ed is closed or revoked, so no terminal is left to hang up.
     const mode = fdMode(fd) orelse return true;
@@ -132,14 +158,16 @@ fn goneCheck(fd: std.posix.fd_t, eio_failure: bool) bool {
     }
 }
 
+const goneCheck = if (builtin.target.os.tag == .windows) goneCheckWindows else goneCheckPosix;
+
 /// The poll flags that mean the terminal hung up, was revoked, or was invalidated.
-const gone_poll_flags = std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
+const gone_poll_flags = poll_fd.POLL.HUP | poll_fd.POLL.ERR | poll_fd.POLL.NVAL;
 
 /// Whether a `POLL.OUT` poll of `fd` shows a hang-up, an error, or an invalid descriptor.
 /// macOS XNU poll with events=0 reports no flags on a closed pty; POLL.OUT surfaces POLLHUP and POLLNVAL.
 fn pollGoneFlags(fd: std.posix.fd_t) !bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-    _ = try std.posix.poll(&fds, 0);
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
+    _ = try poll_fd.poll(&fds, 0);
     return (fds[0].revents & gone_poll_flags) != 0;
 }
 

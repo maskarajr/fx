@@ -139,10 +139,14 @@ var found_termios: ?std.posix.termios = null;
 /// uses the raw call, whose result cannot be reported from there, and TCSANOW,
 /// which does not wait for queued output the way DRAIN and FLUSH do.
 /// `tests/tla/tui_close/TuiClose.tla` `TtyRestored` pins this restore.
-fn restoreFoundTty(fd: std.posix.fd_t) void {
+fn restoreFoundTtyWindows(_: std.posix.fd_t) void {}
+
+fn restoreFoundTtyPosix(fd: std.posix.fd_t) void {
     const found = found_termios orelse return;
     _ = std.c.tcsetattr(fd, .NOW, &found);
 }
+
+const restoreFoundTty = if (builtin.target.os.tag == .windows) restoreFoundTtyWindows else restoreFoundTtyPosix;
 
 /// Kills every child a signal stops, fx's runs in flight and the hook groups
 /// among them, restores terminal state, installs the default disposition,
@@ -159,10 +163,10 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
     // The exit already gave the terminal back, as a third Ctrl+C during the
     // exit finds it: the restore again would move the shell's cursor.
     if (!terminal_given_back.load(.acquire)) {
-        restoreFoundTty(std.posix.STDIN_FILENO);
+        restoreFoundTty(io_mod.stdinFd());
         // Signal context cannot recover from a failed async-signal-safe write.
         _ = std.c.write(
-            std.posix.STDOUT_FILENO,
+            io_mod.stdoutFd(),
             restore.ptr,
             restore.len,
         );
@@ -171,6 +175,15 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
     // its own end claimed the exit, still says them.
     writeExitLines();
 
+    raiseDefault(sig);
+}
+
+fn raiseDefaultWindows(sig: std.posix.SIG) void {
+    _ = sig;
+    std.c._exit(1);
+}
+
+fn raiseDefaultPosix(sig: std.posix.SIG) void {
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),
@@ -179,6 +192,8 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
 }
+
+const raiseDefault = if (builtin.target.os.tag == .windows) raiseDefaultWindows else raiseDefaultPosix;
 
 fn abnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
     abnormalExitHandlerWithRestore(abnormal_exit_restore, sig);
@@ -222,15 +237,20 @@ pub fn closeOnHangup(turn_running: bool) void {
     const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     if (io_mod.getenv("TMUX") != null) {
-        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
+        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, hangupSignal());
     } else if (terminal_progress.supported()) {
-        abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, std.posix.SIG.HUP);
+        abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, hangupSignal());
     } else {
-        abnormalExitHandlerWithRestore(abnormal_exit_restore, std.posix.SIG.HUP);
+        abnormalExitHandlerWithRestore(abnormal_exit_restore, hangupSignal());
     }
     // SIGHUP is blocked in this thread: end at once, with the status it
     // gives, as a death by SIGHUP would.
-    std.c._exit(closer.signal_exit_base + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
+    std.c._exit(closer.signal_exit_base + @as(c_int, @intCast(@backingInt(hangupSignal()))));
+}
+
+fn hangupSignal() std.posix.SIG {
+    if (comptime builtin.target.os.tag == .windows) return .TERM;
+    return .HUP;
 }
 
 /// Installs handlers for SIGINT, SIGTERM, and SIGHUP, so an externally ended
@@ -545,7 +565,7 @@ fn writeExitResumeLine() void {
 
 /// A cut can run in a signal handler. Nothing can report a failed write here.
 fn writeExitScreen(bytes: []const u8) void {
-    _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+    _ = std.c.write(io_mod.stdoutFd(), bytes.ptr, bytes.len);
 }
 
 /// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (R3.8). A
@@ -635,7 +655,7 @@ pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.
 /// a request to close, even when it interrupted an upgrade.
 fn exitCutFinish(cause: closer.ExitCut) u8 {
     if (!terminal_given_back.load(.acquire)) {
-        restoreFoundTty(std.posix.STDIN_FILENO);
+        restoreFoundTty(io_mod.stdinFd());
         // Nothing is left to tell when this write fails.
         writeExitScreen(cut_restore);
         // The signal's own handler then leaves the terminal as it is.
@@ -658,7 +678,7 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
     }
     clearKeptStatusRecordForCut();
     const message = "fx: update installed, but relaunch failed after shutdown timed out.\n";
-    _ = std.c.write(std.posix.STDERR_FILENO, message.ptr, message.len);
+    _ = std.c.write(io_mod.stderrFd(), message.ptr, message.len);
     writeExitResumeLine();
     return 1;
 }
@@ -942,7 +962,7 @@ fn pushLaunchRowsIntoScrollback(
 }
 
 const shutdown_hold_timeout_ms: i64 = 15_000;
-const shutdown_hold_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+const shutdown_hold_file_permissions = io_mod.permissionsFromMode(0o600);
 
 const ShutdownReleaseControls = struct {
     held_path: []const u8,
@@ -3362,12 +3382,12 @@ test "a close signal at once after the exit began still writes the exit's last w
     // runner's.
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
-    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    const stdout_copy = std.c.dup(io_mod.stdoutFd());
     try std.testing.expect(stdout_copy >= 0);
     defer _ = std.c.close(stdout_copy);
-    try std.testing.expect(std.c.dup2(pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    try std.testing.expect(std.c.dup2(pipe[1], io_mod.stdoutFd()) >= 0);
     _ = std.c.close(pipe[1]);
-    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+    defer _ = std.c.dup2(stdout_copy, io_mod.stdoutFd());
 
     try std.testing.expect(closer.start(CutFinishForTest.finish));
     beginExit(.{
@@ -3384,7 +3404,7 @@ test "a close signal at once after the exit began still writes the exit's last w
     }
     try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
     // Stdout back, so the pipe's last writer is gone and its read ends.
-    try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
+    try std.testing.expect(std.c.dup2(stdout_copy, io_mod.stdoutFd()) >= 0);
     var buffer: [256]u8 = undefined;
     var len: usize = 0;
     while (len < buffer.len) {
@@ -3420,12 +3440,12 @@ test "a cut exit that starts no next fx clears the status record an update resta
     // The clear goes to a pipe in place of stdout, which here is the test runner's.
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
-    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    const stdout_copy = std.c.dup(io_mod.stdoutFd());
     try std.testing.expect(stdout_copy >= 0);
     defer _ = std.c.close(stdout_copy);
-    try std.testing.expect(std.c.dup2(pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    try std.testing.expect(std.c.dup2(pipe[1], io_mod.stdoutFd()) >= 0);
     _ = std.c.close(pipe[1]);
-    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+    defer _ = std.c.dup2(stdout_copy, io_mod.stdoutFd());
 
     // A close signal during the restart's exit quits.
     status_record_kept.store(true, .seq_cst);
@@ -3442,7 +3462,7 @@ test "a cut exit that starts no next fx clears the status record an update resta
     try std.testing.expect(!status_record_kept.load(.seq_cst));
 
     // Stdout back, so the pipe's last writer is gone and its read ends.
-    try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
+    try std.testing.expect(std.c.dup2(stdout_copy, io_mod.stdoutFd()) >= 0);
     var buffer: [256]u8 = undefined;
     var len: usize = 0;
     while (len < buffer.len) {

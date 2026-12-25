@@ -10428,7 +10428,7 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
         try home.tmp.dir.writeFile(io_mod.getIo(), .{
             .sub_path = try std.mem.print(&path_buf, ".fx/{s}", .{file_name}),
             .data = login,
-            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         });
     }
 

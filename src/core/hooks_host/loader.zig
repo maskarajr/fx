@@ -307,7 +307,7 @@ fn readHookFile(alloc: std.mem.Allocator, file_path: []const u8, check_mode: boo
     };
     if (stat.kind != .file) return .{ .refused = "is not a regular file" };
     if (stat.size > max_file_bytes) return .{ .refused = "is larger than 1 MiB; fx ignores it" };
-    if (check_mode and stat.permissions.toMode() & trust.group_or_other_write != 0) {
+    if (check_mode and io_mod.permissionsMode(stat.permissions) & trust.group_or_other_write != 0) {
         return .{ .refused = "other users can write this file; fx ignores it until you run chmod go-w on it" };
     }
     // The stat above is not enough: a file swapped for a FIFO after it can only be refused here, at once.
@@ -606,7 +606,7 @@ const Fixture = struct {
 
 fn writeFixture(alloc: std.mem.Allocator, file_path: []const u8, text: []const u8) !void {
     try io_mod.writeFileAtomic(alloc, file_path, text);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, io_mod.permissionsFromMode(0o600), .{});
 }
 
 fn writeProfile(alloc: std.mem.Allocator, fixture: *const Fixture, text: []const u8) !void {
@@ -796,7 +796,7 @@ test "a profile file others can write is ignored" {
     try writeProfile(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}]}}");
     const profile_file = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
     defer alloc.free(profile_file);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), profile_file, std.Io.File.Permissions.fromMode(0o664), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), profile_file, io_mod.permissionsFromMode(0o664), .{});
 
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
@@ -969,7 +969,7 @@ test "a trust file others can write trusts nothing" {
     const trust_file = try trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
     try writeFixture(alloc, trust_file, "{\"version\":1,\"trusted\":[]}");
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_file, std.Io.File.Permissions.fromMode(0o664), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_file, io_mod.permissionsFromMode(0o664), .{});
 
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
@@ -1008,7 +1008,7 @@ test "a refused trust file stops every hook, whatever the trust rule" {
     const trust_file = try trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
     try writeFixture(alloc, trust_file, "{\"version\":1,\"trusted\":[]}");
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_file, std.Io.File.Permissions.fromMode(0o664), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_file, io_mod.permissionsFromMode(0o664), .{});
 
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);

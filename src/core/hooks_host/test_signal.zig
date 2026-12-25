@@ -1,6 +1,7 @@
 //! A FIFO that a test's hook writes its pid to. The test waits for that write
 //! instead of polling a file. Test-only: no product code reaches it.
 
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
@@ -146,7 +147,7 @@ pub const Signal = struct {
             if (filled == buf.len) return error.LineTooLong;
             const left = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
             if (left <= 0) return error.Timeout;
-            var fds = [_]std.posix.pollfd{.{ .fd = self.file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            var fds = [_]poll_fd.PollFd{.{ .fd = self.file.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
             switch (try poll_once.pollOnce(&fds, left)) {
                 .interrupted => continue,
                 .timed_out => return error.Timeout,

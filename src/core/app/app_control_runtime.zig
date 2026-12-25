@@ -42,6 +42,7 @@
 //! server, its tool, and the argument preview the terminal shows; when fx
 //! cannot name them, it offers only a deny and refuses an allow.
 
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -299,6 +300,7 @@ fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_
 /// key reads once from its fd as 64 hex digits, and the fd is closed after").
 /// The caller owns the result and zeroes it before it frees it.
 fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
+    if (comptime builtin.target.os.tag == .windows) return readKeyInputWindows(alloc, fd, timeout_ms);
     defer _ = std.c.close(fd);
     const stat = ownerAndMode(fd) catch return error.ControlKeyUnreadable;
     if (stat.mode & file_type_mask != socket_file_type) return error.ControlKeyNotSocket;
@@ -317,6 +319,33 @@ fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnr
         if (ready == 0) return error.ControlKeyUnreadable;
         if (len == buf.len) return error.ControlKeyInvalid;
         const n = std.posix.read(fd, buf[len..]) catch return error.ControlKeyUnreadable;
+        if (n == 0) break;
+        len += n;
+    }
+    return alloc.dupe(u8, buf[0..len]);
+}
+
+fn readKeyInputWindows(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
+    defer closeControlFd(fd);
+    const handle: std.posix.fd_t = @ptrFromInt(@as(usize, @intCast(fd)));
+    const stat = ownerAndMode(handle) catch return error.ControlKeyUnreadable;
+    if (stat.mode & file_type_mask != socket_file_type) return error.ControlKeyNotSocket;
+    const buf = try alloc.alloc(u8, max_key_input_bytes + 1);
+    defer {
+        std.crypto.secureZero(u8, buf);
+        alloc.free(buf);
+    }
+    var len: usize = 0;
+    const deadline = io_mod.milliTimestamp() + timeout_ms;
+    while (true) {
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return error.ControlKeyUnreadable;
+        var fds = [_]poll_fd.PollFd{.{ .fd = handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+        const ready = poll_fd.poll(&fds, @intCast(left)) catch return error.ControlKeyUnreadable;
+        if (ready == 0) return error.ControlKeyUnreadable;
+        if (len == buf.len) return error.ControlKeyInvalid;
+        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = false } };
+        const n = file.readStreaming(io_mod.getIo(), &.{buf[len..]}) catch return error.ControlKeyUnreadable;
         if (n == 0) break;
         len += n;
     }
@@ -342,7 +371,12 @@ const handoff_socket_buffer_bytes: c_int = 64 * 1024;
 /// it on the read end alone, right before it replaces the process. The write
 /// end never blocks: a handoff that does not fit is an error, never a hang.
 /// Returns the read end; the write end is closed, so the reader sees the end.
-fn handoffSocket(bytes: []const u8) error{ HandoffChannelFailed, HandoffTooLarge }!i32 {
+fn handoffSocketWindows(bytes: []const u8) error{ HandoffChannelFailed, HandoffTooLarge }!i32 {
+    _ = bytes;
+    return error.HandoffChannelFailed;
+}
+
+fn handoffSocketPosix(bytes: []const u8) error{ HandoffChannelFailed, HandoffTooLarge }!i32 {
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.HandoffChannelFailed;
     var keep_read = false;
@@ -368,6 +402,8 @@ fn handoffSocket(bytes: []const u8) error{ HandoffChannelFailed, HandoffTooLarge
     keep_read = true;
     return fds[0];
 }
+
+const handoffSocket = if (builtin.target.os.tag == .windows) handoffSocketWindows else handoffSocketPosix;
 
 /// Makes fx non-dumpable before anything else runs when it was started with
 /// a key fd, so the fd's key is never readable through `/proc` or a debugger
@@ -397,7 +433,7 @@ pub const Handoff = struct {
     root_dir: []u8,
 
     pub fn deinit(self: *Handoff, alloc: Allocator) void {
-        _ = std.c.close(self.read_fd);
+        closeControlFd(self.read_fd);
         alloc.free(self.root_dir);
         self.* = undefined;
     }
@@ -1020,7 +1056,12 @@ const OwnerAndMode = struct { uid: u32, mode: u32 };
 const file_type_mask: u32 = 0o170000;
 const socket_file_type: u32 = 0o140000;
 
-fn ownerAndMode(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
+fn ownerAndModeWindows(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
+    _ = fd;
+    return error.ControlDirUnsafe;
+}
+
+fn ownerAndModePosix(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
         var buf = std.mem.zeroes(linux.Statx);
@@ -1033,7 +1074,20 @@ fn ownerAndMode(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
     }
 }
 
+const ownerAndMode = if (builtin.target.os.tag == .windows) ownerAndModeWindows else ownerAndModePosix;
+
+fn closeControlFdWindows(fd: i32) void {
+    std.os.windows.CloseHandle(@ptrFromInt(@as(usize, @intCast(fd))));
+}
+
+fn closeControlFdPosix(fd: i32) void {
+    _ = std.c.close(fd);
+}
+
+const closeControlFd = if (builtin.target.os.tag == .windows) closeControlFdWindows else closeControlFdPosix;
+
 fn effectiveUid() u32 {
+    if (comptime builtin.target.os.tag == .windows) return 1;
     if (comptime builtin.target.os.tag == .linux) return std.os.linux.geteuid();
     return @intCast(std.c.geteuid());
 }
@@ -1043,7 +1097,7 @@ fn effectiveUid() u32 {
 /// others have any access, so no other account can plant or read a file there.
 fn openPrivateDir(parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
     const io = io_mod.getIo();
-    parent.createDir(io, name, std.Io.File.Permissions.fromMode(0o700)) catch |err| switch (err) {
+    parent.createDir(io, name, io_mod.permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -1152,7 +1206,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const read_fd = handoffSocket(bytes) catch |err| return .{ .failed = err };
             const root_copy = app.alloc.dupe(u8, root_dir) catch |err| {
-                _ = std.c.close(read_fd);
+                closeControlFd(read_fd);
                 return .{ .failed = err };
             };
             debug_trace.logf("control", "handoff_ready seen={d} wait_seq={d}", .{ app.control.seen.count(), app.control.wait_seq });
@@ -1952,12 +2006,12 @@ test "control folders are made private, and a symlinked or shared one is refused
     dirs.close();
     for ([_][]const u8{ "ctrl", "ctrl/sess-1", "ctrl/sess-1/inbox", "ctrl/sess-1/acks", "ctrl/sess-1/rejected" }) |sub| {
         const stat = try tmp.dir.statFile(io, sub, .{ .follow_symlinks = false });
-        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(io_mod.permissionsMode(stat.permissions) & 0o777)));
     }
 
     // A folder others can read is refused, not made private.
     try tmp.dir.createDirPath(io, "shared/sess-1");
-    try tmp.dir.setFilePermissions(io, "shared", std.Io.File.Permissions.fromMode(0o755), .{});
+    try tmp.dir.setFilePermissions(io, "shared", io_mod.permissionsFromMode(0o755), .{});
     const shared = try std.Io.Dir.path.join(alloc, &.{ base, "shared" });
     defer alloc.free(shared);
     try std.testing.expectError(error.ControlDirNotPrivate, openSessionDirs(shared, "sess-1"));

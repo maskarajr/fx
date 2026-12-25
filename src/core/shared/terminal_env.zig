@@ -40,18 +40,18 @@ pub fn colorDisabled() bool {
 /// Whether stdout is a terminal, not a pipe or a file.
 pub fn stdoutIsTerminal() bool {
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return false;
-    return std.c.isatty(std.posix.STDOUT_FILENO) != 0;
+    return std.c.isatty(io_mod.stdoutFd()) != 0;
 }
 
 /// The width of the terminal stdout writes to, in columns; null when stdout
 /// is not a terminal or the terminal does not say.
 pub fn stdoutColumns() ?usize {
-    return terminalColumns(std.posix.STDOUT_FILENO);
+    return terminalColumns(io_mod.stdoutFd());
 }
 
 /// `stdoutColumns`, for the terminal stderr writes to.
 pub fn stderrColumns() ?usize {
-    return terminalColumns(std.posix.STDERR_FILENO);
+    return terminalColumns(io_mod.stderrFd());
 }
 
 fn terminalColumns(fd: std.posix.fd_t) ?usize {

@@ -4,6 +4,7 @@
 //! the kernel collects fx's children itself, it reaps the child, and the group is
 //! killed only while the child runs (`killGroup`).
 
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -90,7 +91,7 @@ pub const Cli = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
-            .pgid = 0,
+            .pgid = io_mod.newProcessGroup(),
         }, .{}) catch |err| {
             traceFailure("spawn", err);
             return null;
@@ -220,16 +221,26 @@ fn stepWhileRunning(pid: std.process.Child.Id, until_ms: i64, cancel: ?*const st
 /// the group is left alone. ESRCH means the group is gone.
 fn killGroup(pid: std.process.Child.Id) void {
     if (!process_tree.childHeldUntilCollected(pid) and !process_tree.childIsRunning(pid)) {
-        debug_trace.logf(trace_scope, "rex group kill skipped pid={d} reason=leader_not_held", .{pid});
+        debug_trace.logf(trace_scope, "rex group kill skipped pid={d} reason=leader_not_held", .{io_mod.pidNumber(pid)});
         return;
     }
     if (builtin.is_test) if (test_signal_sent) |hook| hook(.group, pid);
+    killRexGroup(pid);
+}
+
+fn killRexGroupWindows(pid: std.process.Child.Id) void {
+    std.posix.kill(pid, io_mod.forceStopSignal()) catch {};
+}
+
+fn killRexGroupPosix(pid: std.process.Child.Id) void {
     std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
         // macOS returns EPERM for a group whose only member has exited but is not reaped yet.
         error.ProcessNotFound, error.PermissionDenied => {},
         else => traceFailure("kill group", err),
     };
 }
+
+const killRexGroup = if (builtin.target.os.tag == .windows) killRexGroupWindows else killRexGroupPosix;
 
 /// Ends the call's process group, ends the child's listing at the process door,
 /// then reaps the child. The group goes first, so a close that waits for the
@@ -254,7 +265,7 @@ fn reap(io: std.Io, child: *std.process.Child, slot: process_group.Slot) void {
 /// Gives up a child that the kernel collects itself: closes its pipes and drops
 /// its id, so nothing waits for its pid or signals it later.
 fn forget(io: std.Io, child: *std.process.Child) void {
-    debug_trace.logf(trace_scope, "rex child given up pid={d} reason=kernel_collects_children", .{child.id.?});
+    debug_trace.logf(trace_scope, "rex child given up pid={d} reason=kernel_collects_children", .{io_mod.pidNumber(child.id.?)});
     if (child.stdin) |file| file.close(io);
     if (child.stdout) |file| file.close(io);
     if (child.stderr) |file| file.close(io);
@@ -303,9 +314,9 @@ fn readBounded(
             debug_trace.logf(trace_scope, "rex call failed step=read reason=deadline", .{});
             return null;
         }
-        var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        var fds = [_]poll_fd.PollFd{.{ .fd = file.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
         const step_ms: i32 = @intCast(@min(left_ms, @as(i64, poll_step_ms)));
-        const ready = std.posix.poll(&fds, step_ms) catch |err| {
+        const ready = poll_fd.poll(&fds, step_ms) catch |err| {
             traceFailure("read", err);
             return null;
         };
@@ -313,7 +324,7 @@ fn readBounded(
         // An answer, its end, or an error waits, so the read returns at once.
         // Once `out` is full, one more byte shows that the answer is longer.
         const room = if (got < out.len) out[got..] else spare[0..];
-        const count = std.posix.read(file.handle, room) catch |err| {
+        const count = io_mod.readFd(file.handle, room) catch |err| {
             traceFailure("read", err);
             return null;
         };
@@ -368,7 +379,7 @@ const Fake = struct {
     fn writeRex(self: *Fake, script: []const u8) !void {
         const io = io_mod.getIo();
         try self.tmp.dir.writeFile(io, .{ .sub_path = "rex", .data = script });
-        try self.tmp.dir.setFilePermissions(io, "rex", std.Io.File.Permissions.fromMode(0o755), .{});
+        try self.tmp.dir.setFilePermissions(io, "rex", io_mod.permissionsFromMode(0o755), .{});
     }
 
     fn cli(self: *Fake, cancel: *std.atomic.Value(bool)) !Cli {

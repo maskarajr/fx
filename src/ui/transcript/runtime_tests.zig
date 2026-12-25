@@ -15810,7 +15810,7 @@ test "compacting trimmed command output past a page keeps the Ctrl+O anchor and 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
     defer session_dir.close(io_mod.getIo());
     const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");

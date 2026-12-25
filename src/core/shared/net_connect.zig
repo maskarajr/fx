@@ -23,6 +23,7 @@
 //! Zig's `posixConnect` no longer calls connect(2) after EINTR
 //! (https://codeberg.org/ziglang/zig/issues/31391), and let `os_errors.wrap`
 //! note failed connects instead.
+const poll_fd = @import("poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
@@ -260,7 +261,7 @@ fn resultName(err: net.IpAddress.ConnectError) []const u8 {
 
 fn awaitConnected(io: std.Io, fd: posix.fd_t) net.IpAddress.ConnectError!void {
     while (true) {
-        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+        var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
         const ready = poll_once.pollRaw(&fds, fds.len, cancel_check_ms);
         switch (posix.errno(ready)) {
             .SUCCESS => if (ready > 0) return socketError(fd),
@@ -319,12 +320,18 @@ fn connectError(err: posix.E) net.IpAddress.ConnectError {
 /// A socket like the one std's connect opens: close-on-exec. It is non-blocking while it connects.
 fn openSocket(family: posix.sa_family_t, options: net.IpAddress.ConnectOptions) net.IpAddress.ConnectError!posix.fd_t {
     const mode, const protocol = try Threaded.posixSocketModeProtocol(family, options.mode, options.protocol);
-    const flags: u32 = mode | if (Threaded.socket_flags_unsupported) 0 else posix.SOCK.CLOEXEC;
+    const flags: u32 = if (comptime builtin.target.os.tag == .windows)
+        mode
+    else
+        mode | if (Threaded.socket_flags_unsupported) 0 else posix.SOCK.CLOEXEC;
     while (true) {
         const rc = posix.system.socket(family, flags, protocol);
         switch (posix.errno(rc)) {
             .SUCCESS => {
-                const fd: posix.fd_t = @intCast(rc);
+                const fd: posix.fd_t = if (comptime builtin.target.os.tag == .windows)
+                    @ptrFromInt(@as(usize, @intCast(rc)))
+                else
+                    @intCast(rc);
                 errdefer Threaded.closeFd(fd);
                 if (Threaded.socket_flags_unsupported) try setCloexec(fd);
                 try setNonblocking(fd);
@@ -364,15 +371,27 @@ pub fn tryConnectUnix(path: []const u8) !posix.fd_t {
 const nonblock_flag: usize = @as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
 
 /// Closes `fd` when the process runs another program.
-pub fn setCloexec(fd: posix.fd_t) error{Unexpected}!void {
+fn setCloexecWindows(fd: posix.fd_t) error{Unexpected}!void {
+    _ = fd;
+}
+
+fn setCloexecPosix(fd: posix.fd_t) error{Unexpected}!void {
     _ = try fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC);
 }
 
+pub const setCloexec = if (builtin.target.os.tag == .windows) setCloexecWindows else setCloexecPosix;
+
 /// Makes calls on `fd` return instead of waiting.
-pub fn setNonblocking(fd: posix.fd_t) error{Unexpected}!void {
+fn setNonblockingWindows(fd: posix.fd_t) error{Unexpected}!void {
+    _ = fd;
+}
+
+fn setNonblockingPosix(fd: posix.fd_t) error{Unexpected}!void {
     const flags = try fcntl(fd, posix.F.GETFL, 0);
     _ = try fcntl(fd, posix.F.SETFL, flags | nonblock_flag);
 }
+
+pub const setNonblocking = if (builtin.target.os.tag == .windows) setNonblockingWindows else setNonblockingPosix;
 
 /// Makes calls on `fd` wait until they can finish.
 pub fn setBlocking(fd: posix.fd_t) error{Unexpected}!void {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const poll_fd = @import("poll_fd.zig");
 const builtin = @import("builtin");
 const testing_fifo = @import("testing_fifo.zig");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
@@ -8,6 +9,10 @@ const input_loop_guard = @import("input_loop_guard.zig");
 const profile_paths = @import("profile_paths.zig");
 const windows_console = if (builtin.target.os.tag == .windows)
     @import("windows_console.zig")
+else
+    struct {};
+const windows_dir_permissions = if (builtin.target.os.tag == .windows)
+    @import("windows_dir_permissions.zig")
 else
     struct {};
 
@@ -558,9 +563,9 @@ test "statFile returns NotDir when parent or ancestor is a regular file" {
         secret.close(io);
         const exec_dir = try std.Io.Dir.path.join(alloc, &.{ root, "exec_only" });
         defer alloc.free(exec_dir);
-        try std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+        try std.Io.Dir.cwd().setFilePermissions(io, exec_dir, permissionsFromMode(0o111), .{});
         // Restore write/read permissions for tmpDir cleanup; ignore if already gone.
-        defer std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+        defer std.Io.Dir.cwd().setFilePermissions(io, exec_dir, permissionsFromMode(0o755), .{}) catch {};
 
         const exec_file = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "secret" });
         defer alloc.free(exec_file);
@@ -1140,7 +1145,7 @@ test "openAppendNoFollow creates a missing file with mode 0600 and appends to it
     second.close(getIo());
 
     const stat = try tmp.dir.statFile(getIo(), "journal.jsonl", .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), permissionsMode(stat.permissions) & 0o777);
     var read = try tmp.dir.openFile(getIo(), "journal.jsonl", .{});
     defer read.close(getIo());
     const bytes = try readFileToEnd(alloc, &read, 64);
@@ -1376,7 +1381,9 @@ pub fn absolutePath(value: ?[]const u8) ?[]const u8 {
 /// The environment array libc holds now, valid only until the process next
 /// changes its environment.
 fn liveLibcEnviron() ?RawEnviron {
-    if (comptime !builtin.link_libc) return null;
+    // MinGW has no POSIX `environ` array. Windows reads the process environment
+    // block, and `getenvFromLibc` covers the C `getenv` path.
+    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return null;
     return @ptrCast(std.c.environ);
 }
 
@@ -1724,10 +1731,13 @@ pub fn statModeBits(stat: std.Io.File.Stat) std.posix.mode_t {
     return stat.permissions.toMode();
 }
 
-/// `Dir.setPermissions` panics on Windows in Zig 0.17. Directory privacy there
-/// comes from the profile ACL, so this is a no-op on Windows and chmod elsewhere.
+/// `Dir.setPermissions` panics on Windows in Zig 0.17. POSIX still chmods.
+/// Windows writes a protected DACL from the same mode bits.
 pub fn setDirectoryMode(dir: std.Io.Dir, zio: std.Io, mode: std.posix.mode_t) !void {
-    if (comptime builtin.target.os.tag == .windows) return;
+    if (comptime builtin.target.os.tag == .windows) {
+        try windows_dir_permissions.setMode(dir.handle, mode);
+        return;
+    }
     try dir.setPermissions(zio, permissionsFromMode(mode));
 }
 
@@ -2012,13 +2022,21 @@ const others_write_bits = 0o022;
 /// older fx release left readable by others, which fx reads only while no
 /// one else can change it (D61 in `tests/tla/session_manager/system-design.md`).
 pub fn othersCanWrite(permissions: std.Io.File.Permissions) bool {
-    return permissions.toMode() & others_write_bits != 0;
+    if (comptime builtin.target.os.tag == .windows) {
+        return permissionsMode(permissions) & others_write_bits != 0;
+    } else {
+        return permissions.toMode() & others_write_bits != 0;
+    }
 }
 
 /// `permissions` with the bits `othersCanWrite` checks cleared.
 pub fn withoutOthersWrite(permissions: std.Io.File.Permissions) std.Io.File.Permissions {
-    const mode = permissions.toMode();
-    return .fromMode(mode & ~@as(@TypeOf(mode), others_write_bits));
+    if (comptime builtin.target.os.tag == .windows) {
+        return permissions;
+    } else {
+        const mode = permissions.toMode();
+        return .fromMode(mode & ~@as(@TypeOf(mode), others_write_bits));
+    }
 }
 
 /// A regular file only its owner can write, though others may read it.
@@ -2334,10 +2352,18 @@ fn tcgetattrError(err: std.posix.E) std.posix.TermiosGetError {
 }
 
 /// Linux issues the kernel ioctl: libc there writes a larger termios than Zig's.
-fn tcgetattrErrno(fd: std.posix.fd_t, term: *std.posix.termios) std.posix.E {
+fn tcgetattrErrnoWindows(fd: std.posix.fd_t, term: *std.posix.termios) std.posix.E {
+    _ = fd;
+    _ = term;
+    return .NOTTY;
+}
+
+fn tcgetattrErrnoPosix(fd: std.posix.fd_t, term: *std.posix.termios) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.tcgetattr(fd, term));
     return std.posix.errno(std.c.tcgetattr(fd, term));
 }
+
+const tcgetattrErrno = if (builtin.target.os.tag == .windows) tcgetattrErrnoWindows else tcgetattrErrnoPosix;
 
 /// Sets terminal attributes. Like `tcgetattr`, every failure is an error,
 /// including the EBADF and EINVAL that `std.posix` treats as unreachable.
@@ -2372,10 +2398,19 @@ test "a closed window's terminal is no terminal for tcgetattr and tcsetattr, so 
     try std.testing.expectEqual(error.NotATerminal, tcgetattrError(.NOTTY));
 }
 
-fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.posix.termios) std.posix.E {
+fn tcsetattrErrnoWindows(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.posix.termios) std.posix.E {
+    _ = fd;
+    _ = action;
+    _ = term;
+    return .NOTTY;
+}
+
+fn tcsetattrErrnoPosix(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.posix.termios) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.tcsetattr(fd, action, term));
     return std.posix.errno(std.c.tcsetattr(fd, action, term));
 }
+
+const tcsetattrErrno = if (builtin.target.os.tag == .windows) tcsetattrErrnoWindows else tcsetattrErrnoPosix;
 
 /// Sets terminal `fd` to `term` at once and drops the input it has not read
 /// yet, as TCSAFLUSH does, without TCSAFLUSH's wait for the output already
@@ -2408,10 +2443,17 @@ pub fn dropQueuedInput(fd: std.posix.fd_t) bool {
     };
 }
 
-fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
+fn dropUnreadInputErrnoWindows(fd: std.posix.fd_t) std.posix.E {
+    _ = fd;
+    return .SUCCESS;
+}
+
+fn dropUnreadInputErrnoPosix(fd: std.posix.fd_t) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));
     return std.posix.errno(tcflush(fd, tciflush));
 }
+
+const dropUnreadInputErrno = if (builtin.target.os.tag == .windows) dropUnreadInputErrnoWindows else dropUnreadInputErrnoPosix;
 
 test "setting the terminal mode drops the input not read yet, as TCSAFLUSH did" {
     const test_pty = @import("test_pty.zig");
@@ -2423,12 +2465,12 @@ test "setting the terminal mode drops the input not read yet, as TCSAFLUSH did" 
     raw.lflag.ECHO = false;
     try tcsetattr(pty.slave, .NOW, raw);
     try std.testing.expectEqual(@as(isize, 3), std.c.write(pty.master, "abc", 3));
-    var fds = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 5000));
+    var fds = [_]poll_fd.PollFd{.{ .fd = pty.slave, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&fds, 5000));
 
     try setTerminalMode(pty.slave, raw);
     fds[0].revents = 0;
-    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
+    try std.testing.expectEqual(@as(usize, 0), try poll_fd.poll(&fds, 0));
 }
 
 test "setting the terminal mode never waits for output the terminal has not read, and keeps it" {
@@ -2462,8 +2504,8 @@ test "setting the terminal mode never waits for output the terminal has not read
     var buf: [4096]u8 = undefined;
     var read_back: usize = 0;
     while (read_back < queued) {
-        var fds = [_]std.posix.pollfd{.{ .fd = pty.master, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, 5000) == 0) break;
+        var fds = [_]poll_fd.PollFd{.{ .fd = pty.master, .events = poll_fd.POLL.IN, .revents = 0 }};
+        if (try poll_fd.poll(&fds, 5000) == 0) break;
         const n = std.c.read(pty.master, &buf, buf.len);
         if (n <= 0) break;
         read_back += @intCast(n);
@@ -2676,22 +2718,34 @@ fn handlePathAlloc(alloc: std.mem.Allocator, handle: std.Io.File.Handle) ![]u8 {
 
 pub fn stdinIsTerminal() bool {
     if (comptime builtin.target.os.tag == .windows) return windows_console.isConsole(windows_console.stdinHandle());
-    return std.c.isatty(std.posix.STDIN_FILENO) != 0;
+    return std.c.isatty(stdinFd()) != 0;
 }
 
 pub fn stdoutIsTerminal() bool {
     if (comptime builtin.target.os.tag == .windows) return windows_console.isConsole(windows_console.stdoutHandle());
-    return std.c.isatty(std.posix.STDOUT_FILENO) != 0;
+    return std.c.isatty(stdoutFd()) != 0;
 }
 
 pub fn stderrIsTerminal() bool {
     if (comptime builtin.target.os.tag == .windows) return windows_console.isConsole(windows_console.stderrHandle());
-    return std.c.isatty(std.posix.STDERR_FILENO) != 0;
+    return std.c.isatty(stderrFd()) != 0;
 }
 
 pub fn readStdin(buffer: []u8) !usize {
     if (comptime builtin.target.os.tag == .windows) return windows_console.readStdin(buffer);
-    return std.posix.read(std.posix.STDIN_FILENO, buffer);
+    return std.posix.read(stdinFd(), buffer);
+}
+
+/// Reads `fd`. POSIX uses `read(2)`. Windows uses the handle's streaming read.
+pub fn readFd(fd: std.posix.fd_t, buffer: []u8) !usize {
+    if (comptime builtin.target.os.tag == .windows) {
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        return file.readStreaming(getIo(), &.{buffer}) catch |err| switch (err) {
+            error.EndOfStream => 0,
+            else => |e| e,
+        };
+    }
+    return std.posix.read(fd, buffer);
 }
 
 pub const StdinPoll = struct {
@@ -2709,17 +2763,17 @@ pub fn pollStdin(timeout_ms: i32) !StdinPoll {
             .has_error = polled.has_error,
         };
     }
-    var fds = [_]std.posix.pollfd{.{
-        .fd = std.posix.STDIN_FILENO,
-        .events = std.posix.POLL.IN,
+    var fds = [_]poll_fd.PollFd{.{
+        .fd = stdinFd(),
+        .events = poll_fd.POLL.IN,
         .revents = 0,
     }};
-    _ = try std.posix.poll(&fds, timeout_ms);
+    _ = try poll_fd.poll(&fds, timeout_ms);
     const revents = fds[0].revents;
     return .{
-        .readable = (revents & std.posix.POLL.IN) != 0,
-        .hung_up = (revents & std.posix.POLL.HUP) != 0,
-        .has_error = (revents & std.posix.POLL.ERR) != 0,
+        .readable = (revents & poll_fd.POLL.IN) != 0,
+        .hung_up = (revents & poll_fd.POLL.HUP) != 0,
+        .has_error = (revents & poll_fd.POLL.ERR) != 0,
     };
 }
 
@@ -2735,7 +2789,7 @@ pub const StdinRaw = struct {
             return .{ .windows = saved, .active = true };
         }
         if (!stdinIsTerminal() or !stdoutIsTerminal()) return error.NotATerminal;
-        var self: StdinRaw = .{ .posix = try tcgetattr(std.posix.STDIN_FILENO) };
+        var self: StdinRaw = .{ .posix = try tcgetattr(stdinFd()) };
         var raw = self.posix;
         raw.iflag.BRKINT = false;
         raw.iflag.ICRNL = false;
@@ -2760,7 +2814,7 @@ pub const StdinRaw = struct {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
-        try tcsetattr(std.posix.STDIN_FILENO, .FLUSH, raw);
+        try tcsetattr(stdinFd(), .FLUSH, raw);
         self.active = true;
         return self;
     }
@@ -2770,7 +2824,7 @@ pub const StdinRaw = struct {
         if (comptime builtin.target.os.tag == .windows) {
             windows_console.restore(self.windows);
         } else {
-            tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.posix) catch {};
+            tcsetattr(stdinFd(), .FLUSH, self.posix) catch {};
         }
         self.active = false;
     }
@@ -2783,7 +2837,7 @@ pub fn consoleWindowSize() !struct { rows: u16, cols: u16 } {
     }
     var ws: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
     const req: c_int = @intCast(std.c.T.IOCGWINSZ);
-    const rc = std.c.ioctl(std.posix.STDOUT_FILENO, req, &ws);
+    const rc = std.c.ioctl(stdoutFd(), req, &ws);
     if (rc == -1 or ws.row == 0 or ws.col == 0) return error.UnableToReadTerminalSize;
     return .{ .rows = ws.row, .cols = ws.col };
 }
@@ -2791,6 +2845,82 @@ pub fn consoleWindowSize() !struct { rows: u16, cols: u16 } {
 pub fn currentProcessId() i64 {
     if (comptime builtin.target.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
     return @intCast(std.c.getpid());
+}
+
+/// Integer form of a pid for logs and wire fields. Windows `pid_t` is a handle.
+pub fn stdinFd() std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) return windows_console.stdinHandle() orelse std.Io.File.stdin().handle;
+    return std.posix.STDIN_FILENO;
+}
+
+pub fn stdoutFd() std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) return windows_console.stdoutHandle() orelse std.Io.File.stdout().handle;
+    return std.posix.STDOUT_FILENO;
+}
+
+pub fn stderrFd() std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) return windows_console.stderrHandle() orelse std.Io.File.stderr().handle;
+    return std.posix.STDERR_FILENO;
+}
+
+pub fn pidNumber(pid: std.posix.pid_t) u64 {
+    if (comptime builtin.target.os.tag == .windows) return @intFromPtr(pid);
+    return @intCast(pid);
+}
+
+/// Process group for a new child. POSIX `0` asks for a group of its own.
+/// Windows has no POSIX process group, so the spawn leaves the group unset.
+pub fn newProcessGroup() ?std.posix.pid_t {
+    if (comptime builtin.target.os.tag == .windows) return null;
+    return 0;
+}
+
+/// The signal that force-stops a child. Windows has no `SIGKILL`.
+pub fn forceStopSignal() std.posix.SIG {
+    if (comptime builtin.target.os.tag == .windows) return .TERM;
+    return .KILL;
+}
+
+/// POSIX `SIGSTOP`. Windows has no stop signal.
+pub fn stopSignal() ?std.posix.SIG {
+    if (comptime builtin.target.os.tag == .windows) return null;
+    return .STOP;
+}
+
+/// POSIX `SIGCONT`. Windows has no continue signal.
+pub fn continueSignal() ?std.posix.SIG {
+    if (comptime builtin.target.os.tag == .windows) return null;
+    return .CONT;
+}
+
+/// An unset descriptor. POSIX uses `-1`. Windows uses the invalid handle.
+pub fn invalidFd() std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) return @ptrFromInt(std.math.maxInt(usize));
+    return -1;
+}
+
+pub fn fdMissing(fd: std.posix.fd_t) bool {
+    if (comptime builtin.target.os.tag == .windows) return @intFromPtr(fd) == std.math.maxInt(usize);
+    return fd < 0;
+}
+
+/// A pipe pair. POSIX uses `pipe2`. Windows uses an anonymous pipe.
+pub fn pipePair() ![2]std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) {
+        const kernel = struct {
+            extern "kernel32" fn CreatePipe(
+                read: *std.os.windows.HANDLE,
+                write: *std.os.windows.HANDLE,
+                attrs: ?*anyopaque,
+                size: std.os.windows.DWORD,
+            ) callconv(.winapi) std.os.windows.BOOL;
+        };
+        var read: std.os.windows.HANDLE = undefined;
+        var write: std.os.windows.HANDLE = undefined;
+        if (@backingInt(kernel.CreatePipe(&read, &write, null, 0)) == 0) return error.SystemResources;
+        return .{ read, write };
+    }
+    return std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
 }
 
 /// Returns absolute path evidence reported by an already-open regular file
@@ -2857,9 +2987,20 @@ fn windowsRealpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     if (marker == 3) return error.InputOutput;
     if (marker == 4) return error.BadPathName;
     if (marker == 5) return error.Unexpected;
-    var file = std.Io.Dir.openFileAbsolute(getIo(), path, .{}) catch |err| switch (err) {
+    // `openFileAbsolute` asserts an absolute path. Callers pass `.` and other
+    // relative paths, which POSIX realpath accepts.
+    const absolute = std.Io.Dir.path.isAbsolute(path);
+    const opened = if (absolute)
+        std.Io.Dir.openFileAbsolute(getIo(), path, .{})
+    else
+        std.Io.Dir.cwd().openFile(getIo(), path, .{});
+    var file = opened catch |err| switch (err) {
         error.IsDir => {
-            var dir = std.Io.Dir.openDirAbsolute(getIo(), path, .{}) catch return error.FileNotFound;
+            const opened_dir = if (absolute)
+                std.Io.Dir.openDirAbsolute(getIo(), path, .{})
+            else
+                std.Io.Dir.cwd().openDir(getIo(), path, .{});
+            var dir = opened_dir catch return error.FileNotFound;
             defer dir.close(getIo());
             return windows_console.finalPathAlloc(alloc, dir.handle);
         },
@@ -3550,6 +3691,17 @@ test "caller-owned directory rejects unsafe private children" {
     );
 }
 
+test "setDirectoryMode changes a folder without panicking" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(getIo(), "private", permissionsFromMode(0o700));
+    var dir = try tmp.dir.openDir(getIo(), "private", .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(getIo());
+    try setDirectoryMode(dir, getIo(), 0o700);
+    try setDirectoryMode(dir, getIo(), 0o500);
+    try setDirectoryMode(dir, getIo(), 0o700);
+}
+
 test "a folder that need not be private opens whatever its mode, but never through a symlink" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3579,18 +3731,18 @@ test "a lock on an older release's file takes one others can read, keeps its mod
 
     try tmp.dir.writeFile(getIo(), .{ .sub_path = "readable.lock", .data = "" });
     var readable = try tmp.dir.openFile(getIo(), "readable.lock", .{});
-    try readable.setPermissions(getIo(), .fromMode(0o644));
+    try readable.setPermissions(getIo(), permissionsFromMode(0o644));
     readable.close(getIo());
     // The private lock refuses it, as before.
     try std.testing.expectError(error.PrivateStatePermissionsUnsupported, acquireTimedAdvisoryLock(&dir, "readable.lock", 0));
     var lock = try acquireTimedAdvisoryLockOnOlderFile(&dir, "readable.lock", 0);
     lock.release();
     const kept = try tmp.dir.statFile(getIo(), "readable.lock", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(kept.permissions.toMode() & 0o777)));
+    try std.testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(permissionsMode(kept.permissions) & 0o777)));
 
     try tmp.dir.writeFile(getIo(), .{ .sub_path = "shared.lock", .data = "" });
     var shared = try tmp.dir.openFile(getIo(), "shared.lock", .{});
-    try shared.setPermissions(getIo(), .fromMode(0o666));
+    try shared.setPermissions(getIo(), permissionsFromMode(0o666));
     shared.close(getIo());
     try std.testing.expectError(error.PrivateStatePermissionsUnsupported, acquireTimedAdvisoryLockOnOlderFile(&dir, "shared.lock", 0));
 
@@ -3598,7 +3750,7 @@ test "a lock on an older release's file takes one others can read, keeps its mod
     var made = try acquireTimedAdvisoryLockOnOlderFile(&dir, "new.lock", 0);
     made.release();
     const created = try tmp.dir.statFile(getIo(), "new.lock", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(created.permissions.toMode() & 0o777)));
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(permissionsMode(created.permissions) & 0o777)));
 }
 
 test "timed advisory lock returns busy after deadline" {

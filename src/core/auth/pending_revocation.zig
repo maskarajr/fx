@@ -176,9 +176,12 @@ fn processId() i64 {
 /// A zombie, an fx that exited before its parent reaped it, counts as gone.
 /// A check that fails counts as alive, so the lease still ends at its time.
 fn processAlive(alloc: Allocator, pid: i64) bool {
-    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return false;
-    if (pid <= 0 or pid > std.math.maxInt(std.posix.pid_t)) return false;
-    return process_tree.processIsAlive(alloc, @intCast(pid)) catch true;
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) {
+        return false;
+    } else {
+        if (pid <= 0 or pid > std.math.maxInt(std.posix.pid_t)) return false;
+        return process_tree.processIsAlive(alloc, @intCast(pid)) catch true;
+    }
 }
 
 /// One kept sign-out. Every field is owned and zeroed when released; release
@@ -770,7 +773,7 @@ const Mutation = struct {
         var current = (try session_presence.openCurrent(self.fx_dir.dir, self.place.source.files().record)) orelse return null;
         defer current.file.close(io_mod.getIo());
         const stat = current.stat;
-        if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return error.InsecureKeptSignOuts;
+        if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) return error.InsecureKeptSignOuts;
         // The read buffer grows and shrinks around the tokens. Its result
         // comes straight from `alloc`.
         var wiping: secret.Wiping = .init(alloc);
@@ -1233,7 +1236,7 @@ fn writeRecord(tmp: *testing.TmpDir, name: []const u8, bytes: []const u8, mode: 
     if (mode != 0o600) {
         var file = try fx_dir.dir.openFile(io_mod.getIo(), name, .{ .mode = .read_only });
         defer file.close(io_mod.getIo());
-        try file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(@intCast(mode)));
+        try file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(@intCast(mode)));
     }
 }
 
@@ -1258,7 +1261,7 @@ fn recordMode(tmp: *testing.TmpDir, name: []const u8) !?u32 {
     };
     defer file.close(io_mod.getIo());
     const stat = try file.stat(io_mod.getIo());
-    return @intCast(stat.permissions.toMode() & 0o777);
+    return @intCast(io_mod.permissionsMode(stat.permissions) & 0o777);
 }
 
 test "a fake fx login Keychain keeps the kept sign-outs out of the macOS Keychain" {

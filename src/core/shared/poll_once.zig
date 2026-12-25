@@ -6,6 +6,7 @@
 //! that waits against a deadline calls `pollOnce` instead and, on
 //! `.interrupted`, works out the time left from its deadline again (R2.3).
 
+const poll_fd = @import("poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
@@ -14,9 +15,16 @@ const signal_storm = @import("testing_signal_storm.zig");
 
 pub const Outcome = enum { ready, timed_out, interrupted };
 
+/// Poll descriptor, flags, and wait. Re-exported so a module that may import
+/// this file does not also import `poll_fd.zig`.
+pub const PollFd = poll_fd.PollFd;
+pub const POLL = poll_fd.POLL;
+pub const PollError = poll_fd.PollError;
+pub const poll = poll_fd.poll;
+
 /// Android x86_64 supports ppoll, not the older poll syscall that musl
 /// otherwise uses. Keep the raw result so connect can record the exact errno.
-pub fn pollRaw(fds: [*]posix.pollfd, count: posix.nfds_t, timeout_ms: i32) @TypeOf(posix.system.poll(fds, count, timeout_ms)) {
+fn pollRawPosix(fds: [*]poll_fd.PollFd, count: posix.nfds_t, timeout_ms: i32) @TypeOf(posix.system.poll(fds, count, timeout_ms)) {
     if (comptime builtin.target.os.tag == .linux and builtin.target.cpu.arch == .x86_64) {
         if (timeout_ms < 0) return posix.system.ppoll(fds, count, null, null);
         var timeout: posix.timespec = .{
@@ -28,11 +36,24 @@ pub fn pollRaw(fds: [*]posix.pollfd, count: posix.nfds_t, timeout_ms: i32) @Type
     return posix.system.poll(fds, count, timeout_ms);
 }
 
+fn pollRawWindows(fds: [*]poll_fd.PollFd, count: usize, timeout_ms: i32) isize {
+    const ready = poll_fd.poll(fds[0..count], timeout_ms) catch return -1;
+    return @intCast(ready);
+}
+
+pub const pollRaw = if (builtin.target.os.tag == .windows) pollRawWindows else pollRawPosix;
+
 /// Waits at most `timeout_ms` for an event on `fds`, in one `poll` call, and
 /// on macOS one `select` call for a descriptor that poll cannot watch. A
 /// negative timeout waits not at all, never forever. Errors are the ones
 /// `std.posix.poll` returns.
-pub fn pollOnce(fds: []posix.pollfd, timeout_ms: i64) posix.PollError!Outcome {
+fn pollOnceWindows(fds: []poll_fd.PollFd, timeout_ms: i64) poll_fd.PollError!Outcome {
+    const timeout: i32 = @intCast(std.math.clamp(timeout_ms, 0, std.math.maxInt(i32)));
+    const ready = try poll_fd.poll(fds, timeout);
+    return if (ready == 0) .timed_out else .ready;
+}
+
+fn pollOncePosix(fds: []poll_fd.PollFd, timeout_ms: i64) posix.PollError!Outcome {
     const fds_count = std.math.cast(posix.nfds_t, fds.len) orelse return error.SystemResources;
     const timeout: i32 = @intCast(std.math.clamp(timeout_ms, 0, std.math.maxInt(i32)));
     const rc = pollRaw(fds.ptr, fds_count, timeout);
@@ -49,12 +70,14 @@ pub fn pollOnce(fds: []posix.pollfd, timeout_ms: i64) posix.PollError!Outcome {
     };
 }
 
+pub const pollOnce = if (builtin.target.os.tag == .windows) pollOnceWindows else pollOncePosix;
+
 /// XNU's poll answers POLLNVAL at once for an open descriptor that it cannot
 /// watch, such as a terminal opened through /dev/tty (`fx ask > /dev/tty`),
 /// and select watches it. So such a descriptor is asked of select instead: at
 /// once when another descriptor is ready, else for the whole timeout. A
 /// closed descriptor keeps its POLLNVAL.
-fn selectUnwatchable(fds: []posix.pollfd, timeout_ms: i32) Outcome {
+fn selectUnwatchable(fds: []poll_fd.PollFd, timeout_ms: i32) Outcome {
     var any_unwatchable = false;
     var other_ready = false;
     for (fds) |entry| {
@@ -70,8 +93,8 @@ fn selectUnwatchable(fds: []posix.pollfd, timeout_ms: i32) Outcome {
         if (!waitsInSelect(entry)) continue;
         // select cannot hold this descriptor, so poll's answer stands.
         if (entry.fd >= darwin_fd_setsize) return .ready;
-        if (entry.events & posix.POLL.IN != 0) read_set.add(entry.fd);
-        if (entry.events & posix.POLL.OUT != 0) write_set.add(entry.fd);
+        if (entry.events & poll_fd.POLL.IN != 0) read_set.add(entry.fd);
+        if (entry.events & poll_fd.POLL.OUT != 0) write_set.add(entry.fd);
         highest_fd = @max(highest_fd, entry.fd);
     }
     const wait_ms: i32 = if (other_ready) 0 else timeout_ms;
@@ -92,19 +115,19 @@ fn selectUnwatchable(fds: []posix.pollfd, timeout_ms: i32) Outcome {
     for (fds) |*entry| {
         if (!waitsInSelect(entry.*)) continue;
         var revents: @TypeOf(entry.revents) = 0;
-        if (read_set.has(entry.fd)) revents |= posix.POLL.IN;
-        if (write_set.has(entry.fd)) revents |= posix.POLL.OUT;
+        if (read_set.has(entry.fd)) revents |= poll_fd.POLL.IN;
+        if (write_set.has(entry.fd)) revents |= poll_fd.POLL.OUT;
         entry.revents = revents;
     }
     return if (other_ready or rc > 0) .ready else .timed_out;
 }
 
-fn isUnwatchable(entry: posix.pollfd) bool {
-    return entry.revents == posix.POLL.NVAL and posix.system.fcntl(entry.fd, posix.F.GETFD, @as(usize, 0)) != -1;
+fn isUnwatchable(entry: poll_fd.PollFd) bool {
+    return entry.revents == poll_fd.POLL.NVAL and posix.system.fcntl(entry.fd, posix.F.GETFD, @as(usize, 0)) != -1;
 }
 
 /// Whether select waits on `entry`: poll found nothing on it, or could not watch it.
-fn waitsInSelect(entry: posix.pollfd) bool {
+fn waitsInSelect(entry: poll_fd.PollFd) bool {
     return entry.fd >= 0 and (entry.revents == 0 or isUnwatchable(entry));
 }
 
@@ -135,7 +158,7 @@ test "pollOnce reports a ready descriptor and a timeout" {
     defer for (ends) |fd| {
         _ = std.c.close(fd);
     };
-    var fds = [_]posix.pollfd{.{ .fd = ends[0], .events = posix.POLL.IN, .revents = 0 }};
+    var fds = [_]poll_fd.PollFd{.{ .fd = ends[0], .events = poll_fd.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(Outcome.timed_out, try pollOnce(&fds, 0));
     try std.testing.expectEqual(Outcome.timed_out, try pollOnce(&fds, -5));
     try std.testing.expectEqual(@as(isize, 1), std.c.write(ends[1], "x", 1));
@@ -149,13 +172,13 @@ test "Termux poll preserves the ready count and reports a closed descriptor" {
     defer for (ends) |fd| {
         _ = std.c.close(fd);
     };
-    var fds = [_]posix.pollfd{
-        .{ .fd = ends[1], .events = posix.POLL.OUT, .revents = 0 },
-        .{ .fd = std.math.maxInt(posix.fd_t), .events = posix.POLL.IN, .revents = 0 },
+    var fds = [_]poll_fd.PollFd{
+        .{ .fd = ends[1], .events = poll_fd.POLL.OUT, .revents = 0 },
+        .{ .fd = std.math.maxInt(posix.fd_t), .events = poll_fd.POLL.IN, .revents = 0 },
     };
     try std.testing.expectEqual(2, pollRaw(&fds, fds.len, 1_025));
-    try std.testing.expect(fds[0].revents & posix.POLL.OUT != 0);
-    try std.testing.expect(fds[1].revents & posix.POLL.NVAL != 0);
+    try std.testing.expect(fds[0].revents & poll_fd.POLL.OUT != 0);
+    try std.testing.expect(fds[1].revents & poll_fd.POLL.NVAL != 0);
 }
 
 test "pollOnce hands a signal back instead of restarting its timeout" {
@@ -165,7 +188,7 @@ test "pollOnce hands a signal back instead of restarting its timeout" {
     defer for (ends) |fd| {
         _ = std.c.close(fd);
     };
-    var fds = [_]posix.pollfd{.{ .fd = ends[0], .events = posix.POLL.IN, .revents = 0 }};
+    var fds = [_]poll_fd.PollFd{.{ .fd = ends[0], .events = poll_fd.POLL.IN, .revents = 0 }};
 
     var storm: signal_storm.Storm = .{};
     try storm.start();
@@ -189,9 +212,9 @@ test "pollOnce reports room on an open device that the system poll cannot watch"
     if (comptime builtin.target.os.tag == .wasi) return;
     var sink = try openDevNull();
     defer sink.close(io_mod.getIo());
-    var fds = [_]posix.pollfd{.{ .fd = sink.handle, .events = posix.POLL.OUT, .revents = 0 }};
+    var fds = [_]poll_fd.PollFd{.{ .fd = sink.handle, .events = poll_fd.POLL.OUT, .revents = 0 }};
     try std.testing.expectEqual(Outcome.ready, try pollOnce(&fds, 1_000));
-    try std.testing.expectEqual(@as(@TypeOf(fds[0].revents), posix.POLL.OUT), fds[0].revents);
+    try std.testing.expectEqual(@as(@TypeOf(fds[0].revents), poll_fd.POLL.OUT), fds[0].revents);
 }
 
 test "pollOnce reports room on an unwatchable open device beside a ready pipe" {
@@ -204,13 +227,13 @@ test "pollOnce reports room on an unwatchable open device beside a ready pipe" {
     try std.testing.expectEqual(@as(isize, 1), std.c.write(ends[1], "x", 1));
     var sink = try openDevNull();
     defer sink.close(io_mod.getIo());
-    var fds = [_]posix.pollfd{
-        .{ .fd = ends[0], .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = sink.handle, .events = posix.POLL.OUT, .revents = 0 },
+    var fds = [_]poll_fd.PollFd{
+        .{ .fd = ends[0], .events = poll_fd.POLL.IN, .revents = 0 },
+        .{ .fd = sink.handle, .events = poll_fd.POLL.OUT, .revents = 0 },
     };
     try std.testing.expectEqual(Outcome.ready, try pollOnce(&fds, 1_000));
-    try std.testing.expect(fds[0].revents & posix.POLL.IN != 0);
-    try std.testing.expectEqual(@as(@TypeOf(fds[1].revents), posix.POLL.OUT), fds[1].revents);
+    try std.testing.expect(fds[0].revents & poll_fd.POLL.IN != 0);
+    try std.testing.expectEqual(@as(@TypeOf(fds[1].revents), poll_fd.POLL.OUT), fds[1].revents);
 }
 
 test "pollOnce keeps POLLNVAL for a closed descriptor" {
@@ -218,7 +241,7 @@ test "pollOnce keeps POLLNVAL for a closed descriptor" {
     var sink = try openDevNull();
     const closed_fd = sink.handle;
     sink.close(io_mod.getIo());
-    var fds = [_]posix.pollfd{.{ .fd = closed_fd, .events = posix.POLL.OUT, .revents = 0 }};
+    var fds = [_]poll_fd.PollFd{.{ .fd = closed_fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
     try std.testing.expectEqual(Outcome.ready, try pollOnce(&fds, 1_000));
-    try std.testing.expectEqual(@as(@TypeOf(fds[0].revents), posix.POLL.NVAL), fds[0].revents);
+    try std.testing.expectEqual(@as(@TypeOf(fds[0].revents), poll_fd.POLL.NVAL), fds[0].revents);
 }

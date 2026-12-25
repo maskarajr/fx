@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
@@ -112,33 +113,36 @@ const LauncherWatchdog = struct {
     host_closed: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *LauncherWatchdog) void {
-        if (comptime builtin.target.os.tag == .windows) return;
-        var poll_fds = [_]std.posix.pollfd{.{
-            .fd = std.posix.STDIN_FILENO,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        while (!self.done.load(.acquire)) {
-            poll_fds[0].revents = 0;
-            _ = std.posix.poll(&poll_fds, control_poll_ms) catch {
-                self.host_closed.store(true, .release);
-                _ = std.c.kill(-self.child_pid, std.c.SIG.KILL);
-                return;
-            };
-            if (poll_fds[0].revents == 0) continue;
-            var byte: [1]u8 = undefined;
-            const count = std.posix.read(std.posix.STDIN_FILENO, &byte) catch 0;
-            if (count != 0) {
-                if (byte[0] == command_release_byte) {
-                    self.command_released.store(true, .release);
-                }
-                continue;
-            }
-            self.host_closed.store(true, .release);
-            if (!self.done.load(.acquire)) {
-                _ = std.c.kill(-self.child_pid, std.c.SIG.KILL);
-            }
+        if (comptime builtin.target.os.tag == .windows) {
             return;
+        } else {
+            var poll_fds = [_]poll_fd.PollFd{.{
+                .fd = io_mod.stdinFd(),
+                .events = poll_fd.POLL.IN,
+                .revents = 0,
+            }};
+            while (!self.done.load(.acquire)) {
+                poll_fds[0].revents = 0;
+                _ = poll_fd.poll(&poll_fds, control_poll_ms) catch {
+                    self.host_closed.store(true, .release);
+                    _ = std.c.kill(-self.child_pid, std.c.SIG.KILL);
+                    return;
+                };
+                if (poll_fds[0].revents == 0) continue;
+                var byte: [1]u8 = undefined;
+                const count = std.posix.read(io_mod.stdinFd(), &byte) catch 0;
+                if (count != 0) {
+                    if (byte[0] == command_release_byte) {
+                        self.command_released.store(true, .release);
+                    }
+                    continue;
+                }
+                self.host_closed.store(true, .release);
+                if (!self.done.load(.acquire)) {
+                    _ = std.c.kill(-self.child_pid, std.c.SIG.KILL);
+                }
+                return;
+            }
         }
     }
 };
@@ -172,14 +176,14 @@ const LauncherControl = struct {
 
     fn runInner(self: *LauncherControl) !void {
         if (comptime builtin.target.os.tag == .windows) return;
-        var poll_fds = [_]std.posix.pollfd{.{
+        var poll_fds = [_]poll_fd.PollFd{.{
             .fd = self.server.socket.handle,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
         while (!self.done.load(.acquire)) {
             poll_fds[0].revents = 0;
-            _ = try std.posix.poll(&poll_fds, control_poll_ms);
+            _ = try poll_fd.poll(&poll_fds, control_poll_ms);
             if (poll_fds[0].revents == 0) continue;
 
             var stream = self.server.accept(io_mod.getIo()) catch |err| switch (err) {
@@ -232,11 +236,11 @@ const LauncherControl = struct {
         self: *LauncherControl,
         kind: MarkerKind,
     ) !bool {
-        const report_fd = self.report_fd orelse std.posix.STDERR_FILENO;
+        const report_fd = self.report_fd orelse io_mod.stderrFd();
         switch (kind) {
             .shell_ready => {
                 if (self.phase != .awaiting_shell) return false;
-                setEcho(std.posix.STDOUT_FILENO, true) catch {};
+                setEcho(io_mod.stdoutFd(), true) catch {};
                 std.Io.Dir.deleteFileAbsolute(
                     io_mod.getIo(),
                     self.bootstrap_path,
@@ -379,14 +383,14 @@ pub fn runLauncher(alloc: Allocator) !void {
     if (comptime !isSupported()) return error.TerminalHostUnsupported;
 
     var length_bytes: [4]u8 = undefined;
-    try readExactFd(std.posix.STDIN_FILENO, &length_bytes);
+    try readExactFd(io_mod.stdinFd(), &length_bytes);
     const config_len = std.mem.readInt(u32, &length_bytes, .little);
     if (config_len == 0 or config_len > launcher_config_bytes) {
         return error.InvalidLauncherConfig;
     }
     const config_bytes = try alloc.alloc(u8, config_len);
     defer alloc.free(config_bytes);
-    try readExactFd(std.posix.STDIN_FILENO, config_bytes);
+    try readExactFd(io_mod.stdinFd(), config_bytes);
     var parsed = try json_decode.parseFromSlice(
         LauncherConfig,
         alloc,
@@ -451,19 +455,19 @@ pub fn runLauncher(alloc: Allocator) !void {
 
     if (std.c.setsid() < 0) return error.SessionCreationFailed;
     if (std.c.ioctl(
-        std.posix.STDOUT_FILENO,
+        io_mod.stdoutFd(),
         ioctl_set_controlling_terminal,
         @as(c_int, 0),
     ) < 0) return error.ControllingTerminalFailed;
-    try resizeFd(std.posix.STDOUT_FILENO, parsed.value.dimensions);
-    try writeControlFd(std.posix.STDERR_FILENO, .prepared, 0);
+    try resizeFd(io_mod.stdoutFd(), parsed.value.dimensions);
+    try writeControlFd(io_mod.stderrFd(), .prepared, 0);
 
     var release: [1]u8 = undefined;
-    try readExactFd(std.posix.STDIN_FILENO, &release);
+    try readExactFd(io_mod.stdinFd(), &release);
     if (release[0] != 1) return error.InvalidLauncherRelease;
 
     const terminal_file = std.Io.File{
-        .handle = std.posix.STDOUT_FILENO,
+        .handle = io_mod.stdoutFd(),
         .flags = .{ .nonblocking = false },
     };
     var child = std.process.spawn(io_mod.getIo(), .{
@@ -472,10 +476,10 @@ pub fn runLauncher(alloc: Allocator) !void {
         .stdout = .{ .file = terminal_file },
         .stderr = .{ .file = terminal_file },
         .cwd = .{ .path = parsed.value.cwd },
-        .pgid = 0,
+        .pgid = io_mod.newProcessGroup(),
     }) catch {
         try writeControlFd(
-            std.posix.STDERR_FILENO,
+            io_mod.stderrFd(),
             .startup_failed,
             @backingInt(StartupFailure.shell_unavailable),
         );
@@ -484,7 +488,7 @@ pub fn runLauncher(alloc: Allocator) !void {
     var child_running = true;
     errdefer if (child_running) child.kill(io_mod.getIo());
     const child_pid = child.id orelse return error.ChildIdentityMissing;
-    if (tcsetpgrp(std.posix.STDOUT_FILENO, child_pid) != 0) {
+    if (tcsetpgrp(io_mod.stdoutFd(), child_pid) != 0) {
         return error.ForegroundProcessGroupFailed;
     }
     var watchdog = LauncherWatchdog{ .child_pid = child_pid };
@@ -527,10 +531,10 @@ pub fn runLauncher(alloc: Allocator) !void {
     control.done.store(true, .release);
     watchdog_thread.join();
     control_thread.join();
-    closeFd(std.posix.STDOUT_FILENO);
+    closeFd(io_mod.stdoutFd());
     if (control.failed) {
         try writeControlFd(
-            std.posix.STDERR_FILENO,
+            io_mod.stderrFd(),
             .startup_failed,
             @backingInt(StartupFailure.control_failed),
         );
@@ -540,7 +544,7 @@ pub fn runLauncher(alloc: Allocator) !void {
         (control.phase == .shell_ready and parsed.value.command == null);
     if (!trusted_term) {
         try writeControlFd(
-            std.posix.STDERR_FILENO,
+            io_mod.stderrFd(),
             .startup_failed,
             @backingInt(StartupFailure.profile_failed),
         );
@@ -548,17 +552,17 @@ pub fn runLauncher(alloc: Allocator) !void {
     }
     switch (term) {
         .exited => |code| try writeControlFd(
-            std.posix.STDERR_FILENO,
+            io_mod.stderrFd(),
             .command_exited,
             code,
         ),
         .signal => |signal| try writeControlFd(
-            std.posix.STDERR_FILENO,
+            io_mod.stderrFd(),
             .command_signal,
             @backingInt(signal),
         ),
         .stopped, .unknown => try writeControlFd(
-            std.posix.STDERR_FILENO,
+            io_mod.stderrFd(),
             .invalid_term,
             0,
         ),
@@ -4616,22 +4620,22 @@ fn readAvailableFd(
     var total: usize = 0;
     var poll_timeout = timeout_ms;
     while (total < buffer.len) {
-        var poll_fds = [_]std.posix.pollfd{.{
+        var poll_fds = [_]poll_fd.PollFd{.{
             .fd = fd,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
-        _ = try std.posix.poll(&poll_fds, poll_timeout);
+        _ = try poll_fd.poll(&poll_fds, poll_timeout);
         const revents = poll_fds[0].revents;
         if (revents == 0) break;
-        if (revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) == 0) {
+        if (revents & (poll_fd.POLL.IN | poll_fd.POLL.HUP | poll_fd.POLL.ERR) == 0) {
             if (total == 0) return error.EndOfStream;
             break;
         }
         const count = std.posix.read(fd, buffer[total..]) catch |err| {
             if (err == error.WouldBlock) {
                 if (total == 0 and
-                    revents & (std.posix.POLL.HUP | std.posix.POLL.ERR) != 0)
+                    revents & (poll_fd.POLL.HUP | poll_fd.POLL.ERR) != 0)
                 {
                     return error.EndOfStream;
                 }
@@ -6952,8 +6956,8 @@ test "a release wait that ends with the shell is not a failed start when the mar
     marker[control_nonce_len] = @backingInt(MarkerKind.command_started);
     try writeAllFd(helper.socket.handle, &marker, false);
     var reported: [control_frame_len]u8 = undefined;
-    var fds = [_]std.posix.pollfd{.{ .fd = report[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    if ((try std.posix.poll(&fds, 5_000)) == 0) return error.TestLauncherNeverReported;
+    var fds = [_]poll_fd.PollFd{.{ .fd = report[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+    if ((try poll_fd.poll(&fds, 5_000)) == 0) return error.TestLauncherNeverReported;
     try readExactFd(report[0], &reported);
     try std.testing.expectEqual(@as(u8, @backingInt(ControlKind.command_started)), reported[0]);
 
@@ -7016,8 +7020,8 @@ test "the exit close ends a launcher's session only while the launcher is the pr
     });
     defer leader.kill(io);
     const reports = leader.stdout.?.handle;
-    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var fds = [_]poll_fd.PollFd{.{ .fd = reports, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try poll_fd.poll(&fds, 15_000) != 0);
     var line: [32]u8 = undefined;
     _ = try std.posix.read(reports, &line);
 
@@ -7035,13 +7039,13 @@ test "the exit close ends a launcher's session only while the launcher is the pr
         LauncherIdentity.answer = answer;
         session.endLauncherSession();
         fds[0].revents = 0;
-        try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 200));
+        try std.testing.expectEqual(@as(usize, 0), try poll_fd.poll(&fds, 200));
     }
 
     LauncherIdentity.answer = .matched;
     session.endLauncherSession();
     fds[0].revents = 0;
-    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    try std.testing.expect(try poll_fd.poll(&fds, 15_000) != 0);
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
 }
 
@@ -7091,8 +7095,8 @@ test "the exit close ends the session of a launcher it has not collected while t
     });
     defer leader.kill(io);
     const reports = leader.stdout.?.handle;
-    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var fds = [_]poll_fd.PollFd{.{ .fd = reports, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try poll_fd.poll(&fds, 15_000) != 0);
     var line: [32]u8 = undefined;
     _ = try std.posix.read(reports, &line);
 
@@ -7113,7 +7117,7 @@ test "the exit close ends the session of a launcher it has not collected while t
 
     session.endLauncherSession();
     fds[0].revents = 0;
-    if (try std.posix.poll(&fds, 15_000) == 0) {
+    if (try poll_fd.poll(&fds, 15_000) == 0) {
         std.debug.print("the exit close left the held launcher's session member running\n", .{});
         return error.TestSessionNotEnded;
     }
@@ -7173,8 +7177,8 @@ test "the exit close leaves another program's session alone when the launcher's 
     });
     defer starter.kill(io);
     const reports = starter.stdout.?.handle;
-    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var fds = [_]poll_fd.PollFd{.{ .fd = reports, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try poll_fd.poll(&fds, 15_000) != 0);
     var line: [32]u8 = undefined;
     const line_len = try std.posix.read(reports, &line);
     const leader = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, line[0..line_len], "\n"), 10);
@@ -7200,7 +7204,7 @@ test "the exit close leaves another program's session alone when the launcher's 
         LauncherIdentity.answer = answer;
         session.endLauncherSession();
         fds[0].revents = 0;
-        if (try std.posix.poll(&fds, 200) != 0) {
+        if (try poll_fd.poll(&fds, 200) != 0) {
             std.debug.print("the exit close ended a member of another program's session when the lookup said {s}\n", .{@tagName(answer)});
             return error.TestWrongSessionEnded;
         }
@@ -7504,8 +7508,8 @@ test "the exit close's sweep of a launcher's session and the launcher's collect 
     entry.stdout = null;
     // If the session never collected it, the test does.
     defer if (session.launcher) |*held| held.kill(io);
-    var fds = [_]std.posix.pollfd{.{ .fd = reports.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var fds = [_]poll_fd.PollFd{.{ .fd = reports.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try poll_fd.poll(&fds, 15_000) != 0);
     var line: [32]u8 = undefined;
     _ = try std.posix.read(reports.handle, &line);
     _ = try process_tree.waitUntilExitedUncollected(pid);
@@ -7541,7 +7545,7 @@ test "the exit close's sweep of a launcher's session and the launcher's collect 
     }
     // The sweep ended the member, and the launcher was collected once.
     fds[0].revents = 0;
-    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    try std.testing.expect(try poll_fd.poll(&fds, 15_000) != 0);
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports.handle, &line));
     try std.testing.expect(session.launcher == null);
     try std.testing.expect(!process_tree.childHeldUntilCollected(pid));
@@ -7816,8 +7820,8 @@ fn expectSkipSendsNothing(comptime skip: SkipStep) !void {
     });
     defer leader.kill(io);
     const reports = leader.stdout.?.handle;
-    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var fds = [_]poll_fd.PollFd{.{ .fd = reports, .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try poll_fd.poll(&fds, 15_000) != 0);
     var line: [8]u8 = undefined;
     _ = try std.posix.read(reports, &line);
     session.child_pid = leader.id.?;
@@ -7830,13 +7834,13 @@ fn expectSkipSendsNothing(comptime skip: SkipStep) !void {
         answerSkipStep(skip, &answers, answer);
         skip.run(&session);
         fds[0].revents = 0;
-        try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 200));
+        try std.testing.expectEqual(@as(usize, 0), try poll_fd.poll(&fds, 200));
     }
 
     answerSkipStep(skip, &answers, .matched);
     skip.run(&session);
     fds[0].revents = 0;
-    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    try std.testing.expect(try poll_fd.poll(&fds, 15_000) != 0);
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
 }
 

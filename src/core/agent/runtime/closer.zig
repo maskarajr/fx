@@ -27,6 +27,7 @@
 //! (`tests/tla/tui_close/TuiClose.tla` KeyExit, ExitWithinBudget,
 //! SessionResumable).
 
+const poll_fd = @import("../../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -48,7 +49,10 @@ pub const signal_exit_base = 128;
 /// would, and does not return. It runs on the closer thread, after the save,
 /// and is a signal handler too, so a host whose closer cannot start installs
 /// it directly.
-pub const Finish = std.posix.Sigaction.handler_fn;
+pub const Finish = if (@import("builtin").target.os.tag == .windows)
+    *const fn (std.posix.SIG) callconv(.c) void
+else
+    std.posix.Sigaction.handler_fn;
 
 /// How long an exit may take, from its start until fx ends, in
 /// milliseconds. The app's own exit and every close share it: its SessionEnd
@@ -164,7 +168,7 @@ var exit_began: std.atomic.Value(bool) = .init(false);
 /// and so before any host installs `handler`. They are atomic because a
 /// signal can run the handler on a thread that never synchronized with the
 /// start. The closer thread gets its own copies when it spawns.
-var wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1);
+var wake_write: std.atomic.Value(std.posix.fd_t) = .init(if (@import("builtin").target.os.tag == .windows) @ptrFromInt(std.math.maxInt(usize)) else -1);
 var host_finish: std.atomic.Value(?Finish) = .init(null);
 
 /// Set by `start` on the host's main thread, and read only there.
@@ -469,7 +473,10 @@ pub fn start(finish: Finish) bool {
 
 /// The signals that close a process with no terminal of its own, where an
 /// outside SIGINT is a close too (`fx acp`).
-const all_close_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+const all_close_signals = if (@import("builtin").target.os.tag == .windows)
+    [_]std.posix.SIG{ .TERM, .INT }
+else
+    [_]std.posix.SIG{ .TERM, .HUP, .INT };
 
 /// What each signal had before `installAll` took it, so `restore` puts it
 /// back. Null for a signal the install left alone.
@@ -489,7 +496,12 @@ pub const Installed = struct {
 /// SIGINT. A signal that starts ignored stays ignored
 /// (`signal_disposition.zig`). Without the closer, `finish` takes the
 /// signals itself.
-pub fn installAll(finish: Finish) Installed {
+fn installAllWindows(finish: Finish) Installed {
+    _ = finish;
+    return .{};
+}
+
+fn installAllPosix(finish: Finish) Installed {
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = if (start(finish)) handler else finish },
         .mask = std.posix.sigemptyset(),
@@ -499,6 +511,8 @@ pub fn installAll(finish: Finish) Installed {
     for (all_close_signals, &installed.old) |sig, *old| old.* = signal_disposition.installUnlessIgnored(sig, &action);
     return installed;
 }
+
+pub const installAll = if (@import("builtin").target.os.tag == .windows) installAllWindows else installAllPosix;
 
 /// Owns the read end of the wake pipe.
 /// Set only on the closer thread, where the host's `Finish` runs as plain
@@ -589,7 +603,7 @@ fn waitForWake(wake_read: std.posix.fd_t, timeout_ms: ?i64) bool {
     var byte: [1]u8 = undefined;
     while (true) {
         if (timeout_ms) |ms| {
-            var fds = [1]std.posix.pollfd{.{ .fd = wake_read, .events = std.posix.POLL.IN, .revents = 0 }};
+            var fds = [1]poll_fd.PollFd{.{ .fd = wake_read, .events = poll_fd.POLL.IN, .revents = 0 }};
             const ready = std.c.poll(&fds, 1, @intCast(@min(ms, std.math.maxInt(i32))));
             if (ready == 0) return true;
             // Any other failure falls back to the blocking read, so the

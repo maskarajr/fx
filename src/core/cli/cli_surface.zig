@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -1493,8 +1494,8 @@ const PipeDrain = struct {
             const n = std.c.read(self.fd, &buf, buf.len);
             if (n < 0) {
                 if (std.posix.errno(n) != .AGAIN) return;
-                var ready = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                _ = std.posix.poll(&ready, -1) catch return;
+                var ready = [_]poll_fd.PollFd{.{ .fd = self.fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+                _ = poll_fd.poll(&ready, -1) catch return;
                 continue;
             }
             if (n == 0) return;
@@ -2049,7 +2050,7 @@ const StdoutHangupWatch = struct {
     /// the request; the caller then exits quietly. A pipe, regular file, or
     /// /dev/null reports `not_watchable` so `start` skips spawning a watcher.
     fn sawHangUp(self: *StdoutHangupWatch) StdoutState {
-        const fd = self.stdout orelse std.posix.STDOUT_FILENO;
+        const fd = self.stdout orelse io_mod.stdoutFd();
         if (!terminal_hangup.canHangUp(fd)) return .not_watchable;
         login_flow.failIfTerminalHungUp(null, fd) catch {
             self.hung_up.store(true, .seq_cst);
@@ -4030,13 +4031,13 @@ fn noteSignInRead(ctx: *anyopaque, bytes: []const u8) void {
 }
 
 fn promptYesNoConsentRetry(deps: RunDeps, decision: *decision_line.OneShot) !bool {
-    return promptYesNoConsentRetryFromFd(deps, std.posix.STDIN_FILENO, decision);
+    return promptYesNoConsentRetryFromFd(deps, io_mod.stdinFd(), decision);
 }
 
 fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t, decision: *decision_line.OneShot) !bool {
     // Only a "y" or "yes" typed after the question shows, outside every
     // paste, signs in again (`decision_line.zig`). Another fd is a test's.
-    if (fd == std.posix.STDIN_FILENO) decision.begin();
+    if (fd == io_mod.stdinFd()) decision.begin();
     defer decision.end();
     // A closed stderr pipe ends the command as an output reader gone (exit 141). Only this prompt
     // needs BrokenPipe here, so isTerminalOrOutputGone stays as its other callers expect.
@@ -4194,7 +4195,7 @@ fn setupTerminalAvailableDefault(_: ?*anyopaque) error{TerminalHungUp}!bool {
     if (comptime builtin.target.os.tag == .windows) {
         return io_mod.stdinIsTerminal() and io_mod.stderrIsTerminal();
     }
-    terminal_hangup.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO) catch |err| switch (err) {
+    terminal_hangup.requireTerminals(io_mod.stdinFd(), io_mod.stderrFd()) catch |err| switch (err) {
         error.NotATerminal => return false,
         error.TerminalHungUp => return error.TerminalHungUp,
     };
@@ -4220,12 +4221,12 @@ fn readMaskedKeyDefault(
         const n = if (comptime builtin.target.os.tag == .windows)
             io_mod.readStdin(&byte) catch return error.SetupCancelled
         else
-            std.posix.read(std.posix.STDIN_FILENO, &byte) catch |err| {
-                if (terminal_hangup.terminalGone(std.posix.STDIN_FILENO, err)) return error.TerminalHungUp;
+            std.posix.read(io_mod.stdinFd(), &byte) catch |err| {
+                if (terminal_hangup.terminalGone(io_mod.stdinFd(), err)) return error.TerminalHungUp;
                 return err;
             };
         if (n == 0) {
-            if (terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(io_mod.stdinFd())) return error.TerminalHungUp;
             return error.SetupCancelled;
         }
         switch (byte[0]) {
@@ -4256,7 +4257,7 @@ fn readMaskedKeyDefault(
 
 const MaskedKeyRawMode = struct {
     original: if (builtin.target.os.tag == .windows) void else std.posix.termios = if (builtin.target.os.tag == .windows) {} else undefined,
-    stdin_fd: std.posix.fd_t = if (builtin.target.os.tag == .windows) @ptrFromInt(1) else std.posix.STDIN_FILENO,
+    stdin_fd: std.posix.fd_t = if (builtin.target.os.tag == .windows) @ptrFromInt(1) else io_mod.stdinFd(),
     active: bool = false,
     raw: io_mod.StdinRaw = .{},
 
@@ -4264,7 +4265,7 @@ const MaskedKeyRawMode = struct {
         if (comptime builtin.target.os.tag == .windows) {
             return .{ .raw = try io_mod.StdinRaw.enable(), .active = true };
         }
-        return enableFds(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO);
+        return enableFds(io_mod.stdinFd(), io_mod.stderrFd());
     }
 
     fn enableFds(stdin_fd: std.posix.fd_t, stderr_fd: std.posix.fd_t) !MaskedKeyRawMode {
@@ -4456,12 +4457,12 @@ fn isTerminalOrOutputGone(err: anyerror) bool {
 
 fn writeRealStdout(ctx: ?*anyopaque, text: []const u8) !void {
     const written = if (comptime builtin.target.os.tag != .windows)
-        writeFdAll(std.posix.STDOUT_FILENO, text)
+        writeFdAll(io_mod.stdoutFd(), text)
     else
         std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
     written catch |err| {
         if (comptime builtin.target.os.tag != .windows) {
-            if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(io_mod.stdoutFd(), err)) return error.TerminalHungUp;
         }
         OwnOutput.noteFailure(ctx, err);
         return err;
@@ -4470,12 +4471,12 @@ fn writeRealStdout(ctx: ?*anyopaque, text: []const u8) !void {
 
 fn writeRealStderr(ctx: ?*anyopaque, text: []const u8) !void {
     const written = if (comptime builtin.target.os.tag != .windows)
-        writeFdAll(std.posix.STDERR_FILENO, text)
+        writeFdAll(io_mod.stderrFd(), text)
     else
         std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text);
     written catch |err| {
         if (comptime builtin.target.os.tag != .windows) {
-            if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(io_mod.stderrFd(), err)) return error.TerminalHungUp;
         }
         OwnOutput.noteFailure(ctx, err);
         return err;
@@ -4494,8 +4495,8 @@ fn writeFdAll(fd: std.posix.fd_t, text: []const u8) !void {
                 .INTR => continue,
                 // A full non-blocking descriptor: wait until it takes bytes, without spinning, then write again.
                 .AGAIN => {
-                    var ready = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-                    _ = std.posix.poll(&ready, -1) catch return error.WriteFailed;
+                    var ready = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
+                    _ = poll_fd.poll(&ready, -1) catch return error.WriteFailed;
                     continue;
                 },
                 .PIPE => return error.BrokenPipe,
@@ -4691,7 +4692,7 @@ fn runTopLevelMcp(
 
 /// Whether the terminal that stdout or stderr writes to hung up, checked now. A closed descriptor, a pipe, a file, or /dev/null never counts.
 fn stdioHungUpDefault() bool {
-    return terminal_hangup.terminalHungUp(std.posix.STDOUT_FILENO) or terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO);
+    return terminal_hangup.terminalHungUp(io_mod.stdoutFd()) or terminal_hangup.terminalHungUp(io_mod.stderrFd());
 }
 
 /// What `fx mod` asks before each change (`verbs.HangUpProbe`): whether a write to stdout or stderr found a
@@ -7153,7 +7154,7 @@ const LogoutWaitLine = struct {
 /// Ends `fx login`, or the sign-in of `fx provider`, before its first request
 /// when its terminal hung up, with the same check each sign-in starts with.
 fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinFd(), io_mod.stdoutFd());
 }
 
 /// Revokes the provider's sign-outs that earlier logouts kept because it did
@@ -9640,7 +9641,7 @@ test "login --api-key stores a pasted key without a warning" {
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expectEqualStrings("Saved API key to profile file.\n", capture.stdout.written());
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
-    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
 }
 
 test "login arguments take one provider and --api-key only for vercel and google" {
@@ -11791,7 +11792,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/settings.json",
         .data = "{\"provider\":\"google\"}\n",
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
 
     const FakeGatewayCatalog = struct {

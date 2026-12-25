@@ -6735,7 +6735,7 @@ fn promptRealPermissionApproval(
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
-    return readApprovalLineFrom(std.posix.STDIN_FILENO, buffer);
+    return readApprovalLineFrom(io_mod.stdinFd(), buffer);
 }
 
 /// `readApprovalLine` from fx ask's input `fd`.
@@ -6774,7 +6774,7 @@ fn ctrlCFlag() ?*const std.atomic.Value(bool) {
 /// shows, or after a line from a paste, through fx ask's paste tracker
 /// (`decision_line.dropWaiting`).
 fn dropWaitingDecisionInput(reason: []const u8) decision_line.Drop {
-    return dropWaitingDecisionInputFrom(std.posix.STDIN_FILENO, reason);
+    return dropWaitingDecisionInputFrom(io_mod.stdinFd(), reason);
 }
 
 /// `dropWaitingDecisionInput` from fx ask's input `fd`.
@@ -6862,12 +6862,12 @@ fn realStdinIsTty(_: ?*anyopaque) bool {
 
 fn realStdinHungUp(_: ?*anyopaque) bool {
     if (comptime host_target.is_wasm) return false;
-    return terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO);
+    return terminal_hangup.terminalHungUp(io_mod.stdinFd());
 }
 
 fn realStdoutHungUp(_: ?*anyopaque) bool {
     if (comptime host_target.is_wasm) return false;
-    return terminal_hangup.terminalHungUp(std.posix.STDOUT_FILENO);
+    return terminal_hangup.terminalHungUp(io_mod.stdoutFd());
 }
 
 fn realStdoutIsTty(_: ?*anyopaque) bool {
@@ -6887,13 +6887,13 @@ fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror
 fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         debug_trace.logf("core", "ask output write failed err={s}", .{@errorName(err)});
-        return classifyRealOutputError(std.posix.STDOUT_FILENO, err, error.OutputWriteFailed);
+        return classifyRealOutputError(io_mod.stdoutFd(), err, error.OutputWriteFailed);
     };
 }
 
 fn writeRealStderr(_: ?*anyopaque, text: []const u8) !void {
     std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text) catch |err| {
-        return classifyRealOutputError(std.posix.STDERR_FILENO, err, err);
+        return classifyRealOutputError(io_mod.stderrFd(), err, err);
     };
 }
 
@@ -15576,7 +15576,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
     try home.tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
         .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
-        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     var ctx: AskContext = undefined;
     // An MCP question takes the prompt lock.

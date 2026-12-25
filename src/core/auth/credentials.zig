@@ -2530,7 +2530,7 @@ const SavedLoginFixture = struct {
         try text_utils.writeJsonCompact(login, &body.writer);
         var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), auth_path, .{
             .truncate = true,
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
+            .permissions = io_mod.permissionsFromMode(0o600),
         });
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), body.written());
@@ -2544,7 +2544,7 @@ const SavedLoginFixture = struct {
         const path = try std.Io.Dir.path.join(self.alloc, &.{ self.home, ".fx", relative_path });
         defer self.alloc.free(path);
         try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), std.Io.Dir.path.dirname(path).?);
-        var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true, .permissions = io_mod.permissionsFromMode(0o600) });
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), text);
     }
@@ -3592,9 +3592,9 @@ test "the gateway endpoint setting beats every Gateway source and has no stand-i
     // Linux, where a path-only handle cannot.
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try io_mod.setDirectoryMode(tmp.dir, std.testing.io, 0o700);
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
-    const key_file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    const key_file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = io_mod.permissionsFromMode(0o600) });
     try key_file.writeStreamingAll(io_mod.getIo(), "vck_endpoint\n");
     key_file.close(io_mod.getIo());
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -3632,7 +3632,7 @@ test "the gateway endpoint setting beats every Gateway source and has no stand-i
     try std.testing.expect(try loadSource(alloc, oauth_transport.unavailable_provider, store.provider(), .chatgpt_subscription) == null);
 
     // A key file others can read is refused, and nothing stands in for it.
-    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", .fromMode(0o644), .{});
+    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", io_mod.permissionsFromMode(0o644), .{});
     const refused = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, null);
     try std.testing.expect(refused.credential == null);
     try std.testing.expectEqual(@as(anyerror, error.GatewayEndpointKeyFileInsecure), refused.failure.?.err);

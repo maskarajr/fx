@@ -2337,7 +2337,7 @@ fn writeHookFile(alloc: std.mem.Allocator, fixture: *const HookFixtures, text: [
     const file_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
     defer alloc.free(file_path);
     try io_mod.writeFileAtomic(alloc, file_path, text);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, io_mod.permissionsFromMode(0o600), .{});
 }
 
 fn startRuntime(alloc: std.mem.Allocator, fixture: *HookFixtures) !runtime_lifecycle.UserHooksRuntime {

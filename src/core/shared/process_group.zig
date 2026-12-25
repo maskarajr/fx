@@ -63,6 +63,7 @@
 //! Every child the door starts gets the close signals at their default,
 //! whatever fx itself does with them (`setChildDefaults`).
 
+const poll_fd = @import("poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
@@ -74,6 +75,26 @@ const signal_disposition = @import("signal_disposition.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiments = @import("../config/experiments.zig");
 const process_tree = @import("../execution/process_tree.zig");
+
+fn pidIsZero(pid: std.posix.pid_t) bool {
+    if (comptime builtin.target.os.tag == .windows) return @intFromPtr(pid) == 0;
+    return pid == 0;
+}
+
+/// A kept outliving child, or the free-slot sentinel. Windows `pid_t` cannot
+/// be address zero, so a free slot is null there.
+const KeptPid = if (builtin.target.os.tag == .windows) ?std.posix.pid_t else std.posix.pid_t;
+
+fn keptFree() KeptPid {
+    if (comptime builtin.target.os.tag == .windows) return null;
+    return 0;
+}
+
+fn keptPid(stored: KeptPid) ?std.posix.pid_t {
+    if (comptime builtin.target.os.tag == .windows) return stored;
+    if (stored == 0) return null;
+    return stored;
+}
 
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
@@ -105,7 +126,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = 0,
+        .pgid = io_mod.newProcessGroup(),
     }, .{}) catch |err| return switch (err) {
         error.TooManyChildren => error.SystemResources,
         else => |e| e,
@@ -146,7 +167,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
     if (!process_tree.exitedChildIsUncollected(pid)) {
         // The kernel collected the child itself, under an inherited ignored
         // SIGCHLD, and its exit status with it, so the run has no result.
-        debug_trace.logf("process_group", "run failed pid={d} reason=kernel_collects_children", .{pid});
+        debug_trace.logf("process_group", "run failed pid={d} reason=kernel_collects_children", .{io_mod.pidNumber(pid)});
         return error.Unexpected;
     }
     killGroup(pid);
@@ -183,7 +204,10 @@ pub const Stop = enum(u3) {
 };
 
 /// The signal a foreground supervisor takes as its force request.
-pub const supervisor_stop_signal = std.posix.SIG.USR1;
+pub const supervisor_stop_signal = if (builtin.target.os.tag == .windows)
+    std.posix.SIG.TERM
+else
+    std.posix.SIG.USR1;
 
 /// Who started a child, for `killOwned`: a hooks runtime, or 0 for fx itself.
 pub const Owner = u32;
@@ -245,7 +269,7 @@ fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
     const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
-    const leads_group = if (options.pgid) |group| group == 0 else false;
+    const leads_group = if (options.pgid) |group| pidIsZero(group) else false;
     const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else if (leads_group) .group else .process;
     // A supervisor and a launcher make their own session; a group of their
     // own would not be theirs to lead.
@@ -337,13 +361,13 @@ pub fn killAndReap(child: *std.process.Child, slot: Slot, label: []const u8) voi
         // Each of these stops its own way (`Stop`), never by SIGKILL to it.
         .supervisor, .terminal, .connection => unreachable,
     }
-    std.posix.kill(pid, std.posix.SIG.KILL) catch |err| switch (err) {
+    std.posix.kill(pid, io_mod.forceStopSignal()) catch |err| switch (err) {
         // ESRCH: no such process, so nothing is left to kill and the reap returns at once.
         error.ProcessNotFound => {},
         // Any other failure could leave the reap blocked forever, so the child is not waited for.
         else => {
             release(slot);
-            debug_trace.logf("process", "{s} child kill failed pid={d} err={s}", .{ label, pid, @errorName(err) });
+            debug_trace.logf("process", "{s} child kill failed pid={d} err={s}", .{ label, io_mod.pidNumber(pid), @errorName(err) });
             return;
         },
     };
@@ -403,16 +427,20 @@ var child_defaults_mutex: std.Io.Mutex = .init;
 /// (`darwin_process_spawn.zig`).
 fn setChildDefaults(io: std.Io) void {
     if (comptime !builtin.link_libc) return;
-    if (child_defaults_set.load(.acquire)) return;
-    child_defaults_mutex.lockUncancelable(io);
-    defer child_defaults_mutex.unlock(io);
-    if (child_defaults_set.load(.monotonic)) return;
-    // Only ENOMEM fails it; the next start tries again.
-    if (std.c.pthread_atfork(null, null, signal_disposition.defaultChildSignals) != 0) {
-        debug_trace.logf("process_group", "child signal defaults unavailable; this child keeps the signals fx ignores", .{});
+    if (comptime builtin.target.os.tag == .windows) {
         return;
+    } else {
+        if (child_defaults_set.load(.acquire)) return;
+        child_defaults_mutex.lockUncancelable(io);
+        defer child_defaults_mutex.unlock(io);
+        if (child_defaults_set.load(.monotonic)) return;
+        // Only ENOMEM fails it; the next start tries again.
+        if (std.c.pthread_atfork(null, null, signal_disposition.defaultChildSignals) != 0) {
+            debug_trace.logf("process_group", "child signal defaults unavailable; this child keeps the signals fx ignores", .{});
+            return;
+        }
+        child_defaults_set.store(true, .release);
     }
-    child_defaults_set.store(true, .release);
 }
 
 /// Why a child that `spawnOutliving` starts must outlive fx.
@@ -523,7 +551,7 @@ pub const max_outliving = 16;
 
 /// The children `spawnOutliving` started that fx has not reaped, by pid; 0 is
 /// a free slot. Only the one `reapOutliving` that runs clears a slot.
-var outliving: [max_outliving]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
+var outliving: [max_outliving]std.atomic.Value(KeptPid) = @splat(.init(keptFree()));
 var outliving_reaping: std.atomic.Value(bool) = .init(false);
 
 /// Reaps each child `spawnOutliving` started that has exited, so none stays
@@ -544,24 +572,23 @@ fn reapOutlivingNow() void {
 /// Puts `pid` in a free slot of `table`. With none free it keeps no record
 /// and says so: that child, should it exit while fx lives, stays a zombie
 /// until fx exits.
-fn keepOutliving(table: []std.atomic.Value(std.posix.pid_t), pid: std.posix.pid_t, why: Outlives) void {
+fn keepOutliving(table: []std.atomic.Value(KeptPid), pid: std.posix.pid_t, why: Outlives) void {
     for (table) |*slot| {
-        if (slot.cmpxchgStrong(0, pid, .acq_rel, .monotonic) == null) return;
+        if (slot.cmpxchgStrong(keptFree(), pid, .acq_rel, .monotonic) == null) return;
     }
-    debug_trace.logf("process_group", "outliving child not kept reason=every slot is taken pid={d} kind={s}", .{ pid, @tagName(why) });
+    debug_trace.logf("process_group", "outliving child not kept reason=every slot is taken pid={d} kind={s}", .{ io_mod.pidNumber(pid), @tagName(why) });
 }
 
 /// One non-blocking wait for each kept child (`child_wait.pollExit`): one
 /// that exited, or that is no longer fx's child, leaves its slot.
 /// `waiter.waitpid` makes one call; tests pass a fake.
-fn reapKept(table: []std.atomic.Value(std.posix.pid_t), waiter: anytype) void {
+fn reapKept(table: []std.atomic.Value(KeptPid), waiter: anytype) void {
     for (table) |*slot| {
-        const pid = slot.load(.acquire);
-        if (pid == 0) continue;
+        const pid = keptPid(slot.load(.acquire)) orelse continue;
         var status: c_int = undefined;
         switch (child_wait.pollExit(pid, &status, waiter)) {
             .still_running => {},
-            .exited, .failed => slot.store(0, .release),
+            .exited, .failed => slot.store(keptFree(), .release),
         }
     }
 }
@@ -572,7 +599,7 @@ pub fn outlivingForTest(out: *[max_outliving]std.posix.pid_t) []std.posix.pid_t 
     var count: usize = 0;
     for (&outliving) |*slot| {
         const pid = slot.load(.acquire);
-        if (pid == 0) continue;
+        if (keptPid(pid) == null) continue;
         out[count] = pid;
         count += 1;
     }
@@ -735,12 +762,18 @@ fn liveCount() usize {
     return count;
 }
 
-fn pause() void {
+fn pauseWindows() void {
+    io_mod.sleep(stop_poll_ms * std.time.ns_per_ms);
+}
+
+fn pausePosix() void {
     // A plain nanosleep: fx's normal exit stops from atexit, when its
     // `std.Io` may be gone.
     const time: std.c.timespec = .{ .sec = 0, .nsec = stop_poll_ms * std.time.ns_per_ms };
     _ = std.c.nanosleep(&time, null);
 }
+
+const pause = if (builtin.target.os.tag == .windows) pauseWindows else pausePosix;
 
 /// Takes a connection's place before fx connects to the shared MCP owner:
 /// it holds from a close's save and is refused once fx's end began, as a
@@ -848,7 +881,10 @@ const stop_wait_ms = 500;
 const stop_poll_ms = 5;
 
 /// The ending signals fx passes on to the groups of its runs, as doctor does.
-const ending_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+const ending_signals = if (builtin.target.os.tag == .windows)
+    [_]std.posix.SIG{ .INT, .TERM }
+else
+    [_]std.posix.SIG{ .INT, .TERM, .HUP };
 const SigInt = @typeInfo(std.posix.SIG).@"enum".tag_type;
 
 /// The children fx started and has not released: each entry packs a pid, its
@@ -899,7 +935,7 @@ pub var test_before_reap: if (builtin.is_test) ?*const fn (std.posix.pid_t) void
 var test_group_kill: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void =
     if (builtin.is_test) null else {};
 
-const forward_handler: ?std.posix.Sigaction.handler_fn = forwardSignal;
+const forward_handler = if (builtin.target.os.tag == .windows) {} else forwardSignal;
 
 /// Built at run time: `sigemptyset` cannot run at comptime. Async-signal-safe.
 fn actionOf(handler: ?std.posix.Sigaction.handler_fn) std.posix.Sigaction {
@@ -918,13 +954,15 @@ fn enter(io: std.Io) error{Canceled}!void {
     forward_mutex.lockUncancelable(io);
     defer forward_mutex.unlock(io);
     if (stopBegun()) return error.Canceled;
-    if (in_flight.load(.seq_cst) == 0) {
-        for (ending_signals, &taken) |sig, *took| {
-            var current: std.posix.Sigaction = undefined;
-            std.posix.sigaction(sig, null, &current);
-            took.* = current.handler.handler == std.posix.SIG.DFL;
-            const forward = actionOf(forward_handler);
-            if (took.*) std.posix.sigaction(sig, &forward, null);
+    if (comptime builtin.target.os.tag != .windows) {
+        if (in_flight.load(.seq_cst) == 0) {
+            for (ending_signals, &taken) |sig, *took| {
+                var current: std.posix.Sigaction = undefined;
+                std.posix.sigaction(sig, null, &current);
+                took.* = current.handler.handler == std.posix.SIG.DFL;
+                const forward = actionOf(forward_handler);
+                if (took.*) std.posix.sigaction(sig, &forward, null);
+            }
         }
     }
     if (!exit_hook_set) {
@@ -942,16 +980,18 @@ fn leave(io: std.Io) void {
     forward_mutex.lockUncancelable(io);
     defer forward_mutex.unlock(io);
     if (in_flight.fetchSub(1, .seq_cst) != 1) return;
-    for (ending_signals, &taken) |sig, *took| {
-        if (!took.*) continue;
-        took.* = false;
-        var current: std.posix.Sigaction = undefined;
-        std.posix.sigaction(sig, null, &current);
-        const default = actionOf(std.posix.SIG.DFL);
-        if (current.handler.handler == forward_handler) std.posix.sigaction(sig, &default, null);
+    if (comptime builtin.target.os.tag != .windows) {
+        for (ending_signals, &taken) |sig, *took| {
+            if (!took.*) continue;
+            took.* = false;
+            var current: std.posix.Sigaction = undefined;
+            std.posix.sigaction(sig, null, &current);
+            const default = actionOf(std.posix.SIG.DFL);
+            if (current.handler.handler == forward_handler) std.posix.sigaction(sig, &default, null);
+        }
+        const sig = pending.load(.seq_cst);
+        if (sig != 0) endBySignal(@fromBackingInt(sig));
     }
-    const sig = pending.load(.seq_cst);
-    if (sig != 0) endBySignal(@fromBackingInt(sig));
 }
 
 /// Takes an ending signal at its default while runs are in flight: kills
@@ -968,15 +1008,19 @@ fn forwardSignal(sig: std.posix.SIG) callconv(.c) void {
 
 /// Ends fx as the signal does at its default.
 fn endBySignal(sig: std.posix.SIG) noreturn {
-    const default = actionOf(std.posix.SIG.DFL);
-    std.posix.sigaction(sig, &default, null);
-    var unblock = std.posix.sigemptyset();
-    std.posix.sigaddset(&unblock, sig);
-    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
-    _ = std.c.raise(sig);
-    // Reached only when the signal could not end fx: end with the status it
-    // gives.
-    std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
+    if (comptime builtin.target.os.tag == .windows) {
+        std.c._exit(1);
+    } else {
+        const default = actionOf(std.posix.SIG.DFL);
+        std.posix.sigaction(sig, &default, null);
+        var unblock = std.posix.sigemptyset();
+        std.posix.sigaddset(&unblock, sig);
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
+        _ = std.c.raise(sig);
+        // Reached only when the signal could not end fx: end with the status it
+        // gives.
+        std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
+    }
 }
 
 fn stopAllAtExit() callconv(.c) void {
@@ -992,12 +1036,16 @@ extern "c" fn atexit(function: *const fn () callconv(.c) void) c_int;
 /// another program's group, so the group is left alone.
 fn killGroup(pid: std.posix.pid_t) void {
     if (!process_tree.childHeldUntilCollected(pid) and !process_tree.childIsRunning(pid)) {
-        debug_trace.logf("process_group", "group kill skipped pid={d} reason=leader_not_held", .{pid});
+        debug_trace.logf("process_group", "group kill skipped pid={d} reason=leader_not_held", .{io_mod.pidNumber(pid)});
         return;
     }
     if (builtin.is_test) if (test_group_kill) |hook| hook(pid);
     // No such process: the group is already empty.
-    std.posix.kill(-pid, .KILL) catch {};
+    if (comptime builtin.target.os.tag == .windows) {
+        std.posix.kill(pid, .TERM) catch {};
+    } else {
+        std.posix.kill(-pid, .KILL) catch {};
+    }
 }
 
 /// Ends a run that did not collect its child: the child's group is killed
@@ -1015,7 +1063,7 @@ fn stopUncollected(io: std.Io, child: *std.process.Child, slot: Slot) void {
 /// Gives up a child that the kernel collects itself: closes its pipes and
 /// drops its id, so nothing waits for its pid or signals it later.
 fn forget(io: std.Io, child: *std.process.Child) void {
-    debug_trace.logf("process_group", "child given up pid={d} reason=kernel_collects_children", .{child.id.?});
+    debug_trace.logf("process_group", "child given up pid={d} reason=kernel_collects_children", .{io_mod.pidNumber(child.id.?)});
     closePipes(io, child);
     child.id = null;
 }
@@ -1032,11 +1080,22 @@ fn closePipes(io: std.Io, child: *std.process.Child) void {
 /// The pid, or a connection's descriptor, in the low 32 bits, the stop in
 /// the next 3, the owner above.
 fn pack(id: std.posix.pid_t, stop: Stop, owner: Owner) Word {
+    if (comptime builtin.target.os.tag == .windows) {
+        const bits = @as(u64, @intFromPtr(id)) & 0xffffffff;
+        return @intCast((@as(u64, owner) << 35) | (@as(u64, @backingInt(stop)) << 32) | bits);
+    }
     std.debug.assert((id > 0 or (stop == .connection and id == 0)) and owner < owner_limit);
     return @intCast((@as(u64, owner) << 35) | (@as(u64, @backingInt(stop)) << 32) | @as(u32, @bitCast(id)));
 }
 
 fn pidOf(value: Word) std.posix.pid_t {
+    if (comptime builtin.target.os.tag == .windows) {
+        const bits: usize = @truncate(value);
+        // A listed connection or child never stores a null handle. The
+        // fallback keeps a corrupt word from constructing address zero.
+        if (bits == 0) return @ptrFromInt(1);
+        return @ptrFromInt(bits);
+    }
     return @bitCast(@as(u32, @truncate(value)));
 }
 
@@ -1065,14 +1124,23 @@ fn stopEntry(value: Word) void {
 }
 
 fn stopListed(value: Word) void {
-    if (value == 0 or value == reserved) return;
-    const pid = pidOf(value);
-    switch (stopOf(value)) {
-        .group => _ = std.c.kill(-pid, std.c.SIG.KILL),
-        .process => _ = std.c.kill(pid, std.c.SIG.KILL),
-        .supervisor => _ = std.c.kill(pid, supervisor_stop_signal),
-        // Never a signal: the terminal's own stop and fx's end stop these.
-        .terminal, .connection => {},
+    if (comptime builtin.target.os.tag == .windows) {
+        if (value == 0 or value == reserved) return;
+        const pid = pidOf(value);
+        switch (stopOf(value)) {
+            .group, .process, .supervisor => std.posix.kill(pid, .TERM) catch {},
+            .terminal, .connection => {},
+        }
+    } else {
+        if (value == 0 or value == reserved) return;
+        const pid = pidOf(value);
+        switch (stopOf(value)) {
+            .group => _ = std.c.kill(-pid, std.c.SIG.KILL),
+            .process => _ = std.c.kill(pid, std.c.SIG.KILL),
+            .supervisor => _ = std.c.kill(pid, supervisor_stop_signal),
+            // Never a signal: the terminal's own stop and fx's end stop these.
+            .terminal, .connection => {},
+        }
     }
 }
 
@@ -1123,10 +1191,10 @@ fn groupLives(pid: std.posix.pid_t) bool {
     return true;
 }
 
-var seen_pid: std.atomic.Value(std.posix.pid_t) = .init(0);
+var seen_pid: std.atomic.Value(KeptPid) = .init(keptFree());
 var seen_listed: std.atomic.Value(bool) = .init(false);
-var seen_int: ?std.posix.Sigaction.handler_fn = null;
-var seen_hup: ?std.posix.Sigaction.handler_fn = null;
+var seen_int: if (builtin.target.os.tag == .windows) void else ?std.posix.Sigaction.handler_fn = if (builtin.target.os.tag == .windows) {} else null;
+var seen_hup: if (builtin.target.os.tag == .windows) void else ?std.posix.Sigaction.handler_fn = if (builtin.target.os.tag == .windows) {} else null;
 
 fn recordListing(pid: std.posix.pid_t) void {
     seen_listed.store(isListed(pid), .seq_cst);
@@ -1481,7 +1549,7 @@ test "a run kills what its child left running in the group once the child exits"
     _ = std.c.close(fds[1]);
     write_open = false;
     const poll_once = @import("poll_once.zig");
-    var poll_fds = [_]std.posix.pollfd{.{ .fd = fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    var poll_fds = [_]poll_fd.PollFd{.{ .fd = fds[0], .events = poll_fd.POLL.IN, .revents = 0 }};
     const ended = while (true) switch (try poll_once.pollOnce(&poll_fds, 10_000)) {
         .ready => break true,
         .timed_out => break false,
@@ -1643,7 +1711,7 @@ test "killAndReap kills the whole group of a child that leads one" {
 
     killAndReap(&child, spawned.slot, "test child");
     const poll_once = @import("poll_once.zig");
-    var poll_fds = [_]std.posix.pollfd{.{ .fd = output.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    var poll_fds = [_]poll_fd.PollFd{.{ .fd = output.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
     const ended = while (true) switch (try poll_once.pollOnce(&poll_fds, 10_000)) {
         .ready => break true,
         .timed_out => break false,
@@ -1924,8 +1992,8 @@ test "no signal from fx reaches a terminal's launcher, and the pass runs the ter
 
 /// Whether `fd`'s peer ended within `ms`: its read returns end of file.
 fn peerEnded(fd: std.posix.fd_t, ms: i32) !bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    if (try std.posix.poll(&fds, ms) == 0) return false;
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.IN, .revents = 0 }};
+    if (try poll_fd.poll(&fds, ms) == 0) return false;
     var byte: [1]u8 = undefined;
     return try std.posix.read(fd, &byte) == 0;
 }

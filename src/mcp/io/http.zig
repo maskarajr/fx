@@ -7,6 +7,7 @@
 //! header, and SSE event ids and `retry`; 2026 ignores them. OAuth adds
 //! rejected requests, with their challenge, and `fetch` for any other URL.
 
+const poll_fd = @import("poll_fd.zig");
 const std = @import("std");
 const Io = std.Io;
 const lines = @import("lines.zig");
@@ -904,8 +905,8 @@ fn now(io: Io) i64 {
 fn closedByServer(kept: *std.http.Client.Connection) bool {
     if (kept.reader().bufferedLen() > 0 or kept.stream_reader.interface.bufferedLen() > 0) return true;
     if (comptime @import("builtin").target.os.tag == .windows) return false;
-    var ready = [_]std.posix.pollfd{.{ .fd = kept.stream_reader.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    return (std.posix.poll(&ready, 0) catch return true) > 0;
+    var ready = [_]poll_fd.PollFd{.{ .fd = kept.stream_reader.stream.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+    return (poll_fd.poll(&ready, 0) catch return true) > 0;
 }
 
 /// `url` as `std.Uri.parse` reads it, but with no host when it starts with
@@ -1991,14 +1992,14 @@ const Kept = struct {
         k.answered.reset();
         const node = c.http.connection_pool.free.last orelse return error.TestConnectionNotKept;
         const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
-        var fds = [_]std.posix.pollfd{.{
+        var fds = [_]poll_fd.PollFd{.{
             .fd = connection.stream_reader.stream.socket.handle,
-            .events = std.posix.POLL.IN,
+            .events = poll_fd.POLL.IN,
             .revents = 0,
         }};
         var waited_ms: u32 = 0;
         while (waited_ms < test_wait_ms) : (waited_ms += drop_poll_step_ms) {
-            if (try std.posix.poll(&fds, drop_poll_step_ms) > 0) return;
+            if (try poll_fd.poll(&fds, drop_poll_step_ms) > 0) return;
         }
         return error.TestConnectionNotDropped;
     }

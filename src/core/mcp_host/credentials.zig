@@ -792,7 +792,7 @@ test "v1's logins aren't taken over, and an older fx's store with its flag is re
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, linear));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_path, .{}));
     // An older fx wrote its flag; the login is found, and the flag goes.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "{\"version\":1,\"imported_v1\":true,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{}\"}]}", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "{\"version\":1,\"imported_v1\":true,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{}\"}]}", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     const got = (try store.get(testing.allocator, linear)) orelse return error.TestUnexpectedResult;
     defer secret.zeroAndFree(testing.allocator, got);
     try testing.expectEqualStrings("{}", got);
@@ -1176,24 +1176,24 @@ test "a store file that names a key twice keeps no copy alive: a put leaves one 
     };
 
     // A logout takes every entry of the key.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try testing.expect(try store.remove(alloc, key));
     try Check.saved(store, key, null);
     try Check.saved(store, other, "p1");
 
     // A drop of the login readers see, the first, takes every entry of the key.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try testing.expect(try store.removeIfSame(alloc, key, digest("first"), refused));
     try Check.saved(store, key, null);
     _ = try store.remove(alloc, key);
 
     // The hidden second is no login of this fx's: readers see the first, which stays.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try testing.expect(!try store.removeIfSame(alloc, key, digest("second"), refused));
     try Check.saved(store, key, "first");
 
     // A save leaves one entry of the key: one remove after it leaves none.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try store.put(alloc, key, "new");
     try Check.saved(store, key, "new");
     const bytes = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
@@ -1221,7 +1221,7 @@ test "a dropped login's reason is kept in a private file while no login is saved
     // This fx's own login is dropped: it goes, and why it went is kept in the same step.
     try testing.expect(try store.removeIfSame(alloc, key, digest(credential), refused));
     const stat = try tmp.dir.statFile(testing.io, dropped_test_path, .{});
-    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
     const bytes = try tmp.dir.readFileAlloc(testing.io, dropped_test_path, alloc, .limited(dropped_logins.max_file_bytes));
     defer alloc.free(bytes);
     // No token, name, or address goes in: the record names its login by the key's digest.
@@ -1281,10 +1281,10 @@ test "a dropped login's reason is kept in a private file while no login is saved
     try testing.expect(try store.removeIfSame(alloc, key, digest(credential), refused));
     const stored = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
     defer alloc.free(stored);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "not json", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try testing.expectEqual(login_words.Reason.Kind.refresh_refused, store.droppedRecord(alloc, key).?.reason().kind);
     try testing.expect(store.droppedRecord(alloc, other) == null);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = stored, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = stored, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     _ = try store.remove(alloc, key);
     // A reason that drops no login records nothing.
     try store.put(alloc, key, credential);
@@ -1343,7 +1343,7 @@ test "the credential file is private, and one this fx can't read is never writte
         "not json",
         "{\"version\":3,\"imported_v1\":true,\"servers\":[{\"name\":\"plain\",\"url\":\"https://mcp.plain.com/mcp\",\"credential\":\"{}\"}]}",
     }) |bytes| {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = bytes, .flags = .{ .permissions = .fromMode(0o600) } });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = bytes, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
         try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, .{ .name = "plain", .url = url }));
         try testing.expectError(error.CredentialStoreUnreadable, store.lookup(testing.allocator, .{ .name = "plain", .url = url }));
         try testing.expectError(error.CredentialStoreUnreadable, store.check(testing.allocator));
@@ -1405,7 +1405,7 @@ test "mod credentials stay separate per mod_name, and old entries without mod_na
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = dir_rel ++ "/" ++ file_name,
         .data = "{\"version\":2,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{\\\"access\\\":\\\"profile\\\"}\"}]}",
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
 
     const profile_key: Key = .{ .name = "linear", .url = url };
@@ -1442,7 +1442,7 @@ test "a saved MCP sign-ins file open to others or with another hard link is refu
     var buffer: [320]u8 = undefined;
 
     var file = try tmp.dir.openFile(testing.io, test_path, .{ .mode = .read_write });
-    try file.setPermissions(testing.io, .fromMode(0o644));
+    try file.setPermissions(testing.io, io_mod.permissionsFromMode(0o644));
     file.close(testing.io);
     try testing.expectError(error.CredentialStoreUnreadable, store.lookup(testing.allocator, key));
     try testing.expectError(error.CredentialStoreUnreadable, store.put(testing.allocator, key, "{\"access\":\"other\"}"));
@@ -1454,7 +1454,7 @@ test "a saved MCP sign-ins file open to others or with another hard link is refu
     try testing.expect(std.mem.find(u8, kept, "fxsentinel-d4-3-mcp") != null);
 
     file = try tmp.dir.openFile(testing.io, test_path, .{ .mode = .read_write });
-    try file.setPermissions(testing.io, .fromMode(0o600));
+    try file.setPermissions(testing.io, io_mod.permissionsFromMode(0o600));
     file.close(testing.io);
     try std.Io.Dir.hardLink(tmp.dir, test_path, tmp.dir, "elsewhere", testing.io, .{});
     try testing.expectError(error.CredentialStoreUnreadable, store.lookup(testing.allocator, key));
@@ -1522,7 +1522,7 @@ test "a store file whose parse fails after an escaped credential gives back no b
     const cut = "{\"version\":2,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"\\u0053" ++ wipe_needle[1..] ++ "\"}";
     var dir = try store.openDir();
     defer dir.close();
-    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = cut, .flags = .{ .permissions = .fromMode(0o600) } });
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = cut, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
 
     var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
     try testing.expectError(error.CredentialStoreUnreadable, store.lookup(scan.allocator(), wipe_key));
@@ -1542,7 +1542,7 @@ test "a store file too long to read gives back no block that still holds a crede
     @memcpy(too_long[0..wipe_needle.len], wipe_needle);
     var dir = try store.openDir();
     defer dir.close();
-    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = too_long, .flags = .{ .permissions = .fromMode(0o600) } });
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = too_long, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
 
     var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
     try testing.expectError(error.StreamTooLong, store.lookup(scan.allocator(), wipe_key));
@@ -1591,7 +1591,7 @@ test "the credential store and the dropped logins each read a file of exactly th
     const full = try alloc.alloc(u8, max_store_bytes);
     defer alloc.free(full);
     @memset(full, ' ');
-    try dir.dir.writeFile(testing.io, .{ .sub_path = file_name, .data = full, .flags = .{ .permissions = .fromMode(0o600) } });
+    try dir.dir.writeFile(testing.io, .{ .sub_path = file_name, .data = full, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     const read = (try readFile(alloc, &dir, store)).?;
     defer secret.zeroAndFree(alloc, read);
     try testing.expectEqual(max_store_bytes, read.len);

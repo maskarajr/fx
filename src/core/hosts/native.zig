@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("host.zig");
@@ -106,14 +107,18 @@ fn writeClipboardText(
 /// again, so signals cannot stretch the copy past it ("native clipboard copy
 /// keeps its deadline while signals interrupt the wait for room").
 fn waitWritable(fd: std.posix.fd_t, remaining_ms: i64) !void {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+    var fds = [_]poll_fd.PollFd{.{ .fd = fd, .events = poll_fd.POLL.OUT, .revents = 0 }};
     switch (poll_once.pollOnce(&fds, remaining_ms) catch return error.WriteFailed) {
         .timed_out => return error.WriteTimeout,
         .ready, .interrupted => {},
     }
 }
 
-fn setNonBlocking(fd: std.posix.fd_t) !void {
+fn setNonBlockingWindows(fd: std.posix.fd_t) !void {
+    _ = fd;
+}
+
+fn setNonBlockingPosix(fd: std.posix.fd_t) !void {
     const current = while (true) {
         const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
         switch (std.posix.errno(rc)) {
@@ -129,6 +134,8 @@ fn setNonBlocking(fd: std.posix.fd_t) !void {
         else => return error.FileControlFailed,
     };
 }
+
+const setNonBlocking = if (builtin.target.os.tag == .windows) setNonBlockingWindows else setNonBlockingPosix;
 
 const ClipboardProcessResult = struct {
     term: std.process.Child.Term,
@@ -389,6 +396,7 @@ fn clipboardCommand(os_tag: std.Target.Os.Tag) ?[]const []const u8 {
     return switch (os_tag) {
         .macos => &.{"pbcopy"},
         .linux => &.{ "xclip", "-selection", "clipboard" },
+        .windows => &.{"clip"},
         else => null,
     };
 }
@@ -531,15 +539,29 @@ test "native clipboard selects the platform command" {
         &.{ "xclip", "-selection", "clipboard" },
         clipboardCommand(.linux).?,
     );
-    try std.testing.expect(clipboardCommand(.windows) == null);
+    try std.testing.expectEqualStrings("clip", clipboardCommand(.windows).?[0]);
     try std.testing.expect(clipboardCommand(.wasi) == null);
+}
+
+test "windows clipboard round trip uses clip" {
+    if (comptime builtin.target.os.tag != .windows) return;
+    const marker = "fx-windows-clipboard-probe";
+    try std.testing.expect(try copyToClipboard(null, marker));
+    const result = try std.process.run(std.testing.allocator, io_mod.getIo(), .{
+        .argv = &.{ "powershell", "-NoProfile", "-STA", "-Command", "Get-Clipboard -Raw" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expect(std.mem.find(u8, result.stdout, marker) != null);
 }
 
 test "native clipboard accepts only a successful exit" {
     try std.testing.expect(copySucceeded(.{ .exited = 0 }));
     try std.testing.expect(!copySucceeded(.{ .exited = 1 }));
     try std.testing.expect(!copySucceeded(.{ .signal = .TERM }));
-    try std.testing.expect(!copySucceeded(.{ .stopped = .STOP }));
+    try std.testing.expect(!copySucceeded(.{ .stopped = .TERM }));
     try std.testing.expect(!copySucceeded(.{ .unknown = 1 }));
 }
 

@@ -328,7 +328,7 @@ test "stored key file of exactly max_key_file_bytes is present and loads, and on
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = profile_paths.api_key_file_name,
         .data = max_key,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     try std.testing.expectEqual(host.SecretStorePresence.present, presenceInDir(fx_dir.dir));
     const loaded = (try loadFromDir(alloc, &fx_dir.dir)) orelse return error.TestUnexpectedMissingStoredKey;
@@ -341,7 +341,7 @@ test "stored key file of exactly max_key_file_bytes is present and loads, and on
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = profile_paths.api_key_file_name,
         .data = over_key,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
     try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(alloc, &fx_dir.dir));
@@ -435,7 +435,7 @@ test "stored key round-trips through ~/.fx/api-key at 0600 when FX_DISABLE_KEYCH
     try provider.store(alloc, sentinel);
 
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
-    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
     try std.testing.expectEqual(host.SecretStorePresence.present, provider.presence());
 
     const loaded = (try provider.load(alloc)) orelse return error.TestUnexpectedMissingStoredKey;
@@ -474,7 +474,7 @@ test "a stored key file open to others is not present either" {
     defer fx_dir.close();
     try storeInDir(std.testing.allocator, &fx_dir, "fxsentinel-d4-2b-open-key");
     var file = try tmp.dir.openFile(std.testing.io, profile_paths.api_key_file_name, .{ .mode = .read_write });
-    try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o644));
+    try file.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o644));
     file.close(std.testing.io);
     try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
 }

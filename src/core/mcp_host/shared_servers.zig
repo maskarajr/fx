@@ -7,6 +7,7 @@
 //! A shared server's calls get handles from `0x8000_0000 | n`: the engine's
 //! handles count up from 1 and stay far below 2^31 in one process, so the two
 //! never meet in the runtime's `calls` map.
+const io_mod = @import("../shared/io.zig");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
@@ -900,7 +901,7 @@ fn removeTestDir(path: []const u8) void {
 fn shortHome(alloc: Allocator, tag: []const u8) ![]u8 {
     const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-shared-{s}-{d}", .{ tag, std.c.getpid() });
     removeTestDir(path);
-    try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, path, io_mod.permissionsFromMode(0o700));
     return path;
 }
 
@@ -1375,7 +1376,7 @@ test "a refused call ends as never run, and the other calls stay in flight" {
     }
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
-    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, run, io_mod.permissionsFromMode(0o700));
     const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     var stop: std.Io.Event = .unset;

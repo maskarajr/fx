@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const process_group = @import("../shared/process_group.zig");
+const builtin = @import("builtin");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 
 /// The signals a CLI surface that runs hooks handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
@@ -26,7 +27,13 @@ fn slotOf(sig: std.posix.SIG) usize {
 /// action, so the process ends by that signal, as it would without this handler. A run passes a signal at
 /// its default on to its group itself, but this handler replaces the default, so it stops those groups too,
 /// as the TUI's abnormal-exit handler does. `fx ask`'s closer ends with it after its save (`closer.zig`).
-pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
+fn exitBySignalWindows(sig: std.posix.SIG) callconv(.c) void {
+    _ = sig;
+    process_group.killLive();
+    std.c._exit(1);
+}
+
+fn exitBySignalPosix(sig: std.posix.SIG) callconv(.c) void {
     process_group.killLive();
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -36,6 +43,8 @@ pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
 }
+
+pub const exitBySignal = if (builtin.target.os.tag == .windows) exitBySignalWindows else exitBySignalPosix;
 
 /// Installs `exitBySignal` for each signal in `signals`, and keeps the previous dispositions. A signal that starts
 /// ignored stays ignored (`signal_disposition.zig`). Call it once, on the main thread, before the surface starts a

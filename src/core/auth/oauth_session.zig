@@ -500,7 +500,7 @@ fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     var file = current.file;
 
     const stat = current.stat;
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
         debug_trace.logf("auth", "session load failed source=file step=permissions err=InsecureAuthFile", .{});
         return .unusable;
     }
@@ -1249,7 +1249,7 @@ const LoginStore = struct {
                 var current = (try session_presence.openCurrent(self.credentials_dir.dir, name.slice())) orelse return null;
                 defer current.file.close(io_mod.getIo());
                 const stat = current.stat;
-                if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return error.InsecureAuthFile;
+                if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) return error.InsecureAuthFile;
                 var wiping: secret.Wiping = .init(alloc);
                 const bytes = try io_mod.readFileToEnd(wiping.allocator(), &current.file, max_auth_file_bytes);
                 defer secret.zeroAndFree(alloc, bytes);
@@ -2584,7 +2584,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
     defer current.file.close(io_mod.getIo());
 
     const stat = current.stat;
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
         debug_trace.logf("auth", "session load failed step=permissions err=InsecureAuthFile", .{});
         return error.InsecureAuthFile;
     }
@@ -3000,7 +3000,7 @@ fn readKeptTeamIn(alloc: Allocator, fx_dir: std.Io.Dir) !?KeptTeam {
     var current = (try session_presence.openCurrent(fx_dir, kept_team_file_name)) orelse return null;
     defer current.file.close(io_mod.getIo());
     const stat = current.stat;
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return error.InsecureKeptTeamFile;
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) return error.InsecureKeptTeamFile;
     const bytes = try io_mod.readFileToEnd(alloc, &current.file, max_kept_team_file_bytes + 1);
     defer alloc.free(bytes);
     return try parseKeptTeam(alloc, bytes);
@@ -5205,7 +5205,7 @@ test "a sign-in is refused while the last login's credential or the login index 
     {
         var file = try credentials.openFile(std.testing.io, "user_x.json", .{});
         defer file.close(std.testing.io);
-        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o400));
+        try file.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o400));
     }
     try std.testing.expectError(error.CredentialStorageUnavailable, requireSignInStorage());
 
@@ -5218,12 +5218,12 @@ test "a sign-in is refused while the last login's credential or the login index 
     defer fx_dir.close(std.testing.io);
     var index_file = try fx_dir.openFile(std.testing.io, "logins.json", .{});
     defer index_file.close(std.testing.io);
-    try index_file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o400));
+    try index_file.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o400));
     try std.testing.expectError(error.CredentialStorageUnavailable, requireSignInStorage());
 }
 
 fn writeTestIndex(home: *StoreTestHome, bytes: []const u8) !void {
-    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/" ++ login_index_file_name, .data = bytes, .flags = .{ .permissions = .fromMode(0o600) } });
+    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/" ++ login_index_file_name, .data = bytes, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
 }
 
 test "an empty old record holds no login, never hides the store's login, and a sign-in removes it" {
@@ -5446,13 +5446,13 @@ test "a kept team file of exactly max_kept_team_file_bytes loads, and one byte m
     defer alloc.free(full);
     @memcpy(full[0..team.len], team);
     @memset(full[team.len..], ' ');
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kept_team_file_name, .data = full[0..max_kept_team_file_bytes], .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kept_team_file_name, .data = full[0..max_kept_team_file_bytes], .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
 
     var kept = (try readKeptTeamIn(alloc, tmp.dir)) orelse return error.TestUnexpectedResult;
     defer kept.deinit(alloc);
     try std.testing.expectEqualStrings("acme", kept.slug.?);
 
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kept_team_file_name, .data = full, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kept_team_file_name, .data = full, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try std.testing.expectError(error.StreamTooLong, readKeptTeamIn(alloc, tmp.dir));
 }
 
@@ -5566,7 +5566,7 @@ test "a chat whose process learned one account and whose team was picked for ano
     defer fx_dir.close(std.testing.io);
     // An older fx wrote the record last, so it says no account.
     try writeTestAuthFile(fx_dir, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":1,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\"}");
-    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/" ++ logins_dir_name ++ "/team_b.json", .data = "{\"version\":2,\"team_id\":\"team_b\",\"old_record_account\":\"user_x\",\"credential\":\"_auth\"}\n", .flags = .{ .permissions = .fromMode(0o600) } });
+    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/" ++ logins_dir_name ++ "/team_b.json", .data = "{\"version\":2,\"team_id\":\"team_b\",\"old_record_account\":\"user_x\",\"credential\":\"_auth\"}\n", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     try writeTestIndex(&home, "{\"version\":2,\"last\":\"team_b\",\"keys\":[\"team_b\"]}\n");
     try bindKey("team_b");
     // Another chat of this process learned account Y on the record.

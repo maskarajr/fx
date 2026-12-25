@@ -32,8 +32,8 @@ const folder_suffix_bytes = 8;
 /// A folder's name while its store makes it, before its lock is held. The
 /// sweep looks only at whole names, so it never takes a folder on its way.
 const making_suffix = ".new";
-const private_dir: std.Io.File.Permissions = .fromMode(0o700);
-const private_file: std.Io.File.Permissions = .fromMode(0o600);
+const private_dir: std.Io.File.Permissions = io_mod.permissionsFromMode(0o700);
+const private_file: std.Io.File.Permissions = io_mod.permissionsFromMode(0o600);
 
 /// The most images the store keeps (R3.7). The oldest file goes first. The
 /// transcript owes the terminal at most as many (`inline_images.Screen`).
@@ -521,7 +521,7 @@ test "a PNG gets a private file and its size; the same PNG is written once" {
     const read = io_mod.readRegularFile(arena, got[0].path, 1024);
     try std.testing.expectEqualSlices(u8, png, read.bytes);
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), got[0].path, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
 }
 
 test "an image that is not a PNG, or not base64, has no view" {
@@ -648,7 +648,7 @@ test "a dead fx's image folder is swept, and a running fx's, another user's kind
     try tmp.dir.writeFile(io, .{ .sub_path = dead ++ "/a.png", .data = "x" });
     // Open to others: no store made it.
     const open = folder_prefix ++ "00000000000000cc";
-    try tmp.dir.createDir(io, open, .fromMode(0o755));
+    try tmp.dir.createDir(io, open, io_mod.permissionsFromMode(0o755));
     // On its way: a store makes it under another name.
     const making = folder_prefix ++ "00000000000000dd" ++ making_suffix;
     try tmp.dir.createDir(io, making, private_dir);

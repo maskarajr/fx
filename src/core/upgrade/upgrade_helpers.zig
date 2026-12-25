@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -922,10 +923,10 @@ test "replaceBinary fallback copy keeps the new binary executable" {
     var src_dir = try tmp.dir.openDir(io_mod.getIo(), "fx-src", .{});
     defer src_dir.close(io_mod.getIo());
     try writeTempFile(src_dir, "fx-new", "new");
-    try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src/fx-new", std.Io.File.Permissions.fromMode(0o755), .{});
-    try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o555), .{});
+    try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src/fx-new", io_mod.permissionsFromMode(0o755), .{});
+    try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", io_mod.permissionsFromMode(0o555), .{});
     // Cleanup needs fx-src writable again; if this fails, only the temp dir is left, and cleanup ignores that.
-    defer tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+    defer tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", io_mod.permissionsFromMode(0o755), .{}) catch {};
     // Root and CAP_DAC_OVERRIDE write into fx-src whatever its mode, so the rename
     // succeeds, the copy never runs, and this test has nothing to prove.
     if (tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "fx-src/mode-probe", .data = "" })) |_| {
@@ -943,7 +944,7 @@ test "replaceBinary fallback copy keeps the new binary executable" {
     // The copy leaves the source in place; a rename would have moved it.
     _ = try src_dir.statFile(io_mod.getIo(), "fx-new", .{});
     const replaced = try tmp.dir.statFile(io_mod.getIo(), "fx-old", .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), replaced.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), io_mod.permissionsMode(replaced.permissions) & 0o777);
 }
 
 test "replaceBinary keeps the target when the source is missing" {
@@ -1018,12 +1019,12 @@ const OneAnswerServer = struct {
         const started = std.Io.Clock.Timestamp.now(z, .awake);
         var buf: [64]u8 = undefined;
         var reader = conn.reader(z, &buf);
-        var fds = [_]std.posix.pollfd{.{ .fd = conn.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        var fds = [_]poll_fd.PollFd{.{ .fd = conn.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
         while (true) {
             const waited_ms = started.durationTo(std.Io.Clock.Timestamp.now(z, .awake)).raw.toMilliseconds();
             if (waited_ms >= limit_ms) return;
             fds[0].revents = 0;
-            const ready = std.posix.poll(&fds, @intCast(@as(i64, limit_ms) - waited_ms)) catch return;
+            const ready = poll_fd.poll(&fds, @intCast(@as(i64, limit_ms) - waited_ms)) catch return;
             if (ready == 0) return;
             // Readable: a byte or the end of the stream is waiting, so this does not block.
             _ = reader.interface.takeByte() catch |err| {

@@ -1,3 +1,4 @@
+const poll_fd = @import("../shared/poll_fd.zig");
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const doctor_areas = @import("../cli/doctor_areas.zig");
@@ -1204,8 +1205,8 @@ test "app_upgrade_runtime's typed-input check leaves a resize wake for the event
 
     try std.testing.expect(!Runtime(WakeKeepingUpgradeTestApp).terminalInputWaiting(&app));
 
-    var fds = [_]std.posix.pollfd{.{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0));
+    var fds = [_]poll_fd.PollFd{.{ .fd = wake_pipe[0], .events = poll_fd.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try poll_fd.poll(&fds, 0));
 }
 
 test "app_upgrade_runtime waits for idle while another agent needs the user, and never refuses" {

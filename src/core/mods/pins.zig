@@ -11,7 +11,30 @@
 //! standalone (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const manifest = @import("manifest.zig");
+
+/// Unix `mode` as `std.Io.File.Permissions`. POSIX passes the mode through.
+/// Windows stores the read-only attribute. Kept here so this module stays
+/// standalone.
+pub fn permissionsFromMode(mode: std.posix.mode_t) std.Io.File.Permissions {
+    if (comptime builtin.target.os.tag == .windows) {
+        const bits: u32 = @intCast(mode);
+        const value: u32 = if (bits & 0o222 == 0) 0x1 else 0x80;
+        return @fromBackingInt(@intCast(value));
+    }
+    return .fromMode(mode);
+}
+
+/// Mode bits Zig stored on `permissions`. POSIX returns `toMode()`. Windows
+/// reports only the read-only attribute, as `0o444` or `0o666`.
+pub fn permissionsMode(permissions: std.Io.File.Permissions) std.posix.mode_t {
+    if (comptime builtin.target.os.tag == .windows) {
+        const bits: u32 = @intCast(@backingInt(permissions));
+        return if (bits & 0x1 != 0) 0o444 else 0o666;
+    }
+    return permissions.toMode();
+}
 
 pub const default_lock_deadline_ms: u64 = 2_000;
 const default_max_resolve_attempts: usize = 8;
@@ -105,7 +128,7 @@ fn parseLinkTarget(target: []const u8, mod_name: []const u8) ?[token_hex_bytes]u
 /// Opens or creates `<root>/.locks/pins` with private `0o700` permissions,
 /// rejecting symlinks. Caller owns the returned directory handle.
 pub fn openOrCreatePrivatePinsDir(root_dir: std.Io.Dir, io: std.Io) !std.Io.Dir {
-    root_dir.createDir(io, locks_dir_name, .fromMode(0o700)) catch |err| switch (err) {
+    root_dir.createDir(io, locks_dir_name, permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -115,7 +138,7 @@ pub fn openOrCreatePrivatePinsDir(root_dir: std.Io.Dir, io: std.Io) !std.Io.Dir 
     });
     defer locks_dir.close(io);
 
-    locks_dir.createDir(io, pins_dir_name, .fromMode(0o700)) catch |err| switch (err) {
+    locks_dir.createDir(io, pins_dir_name, permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -454,7 +477,7 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
     var pins_dir = try openOrCreatePrivatePinsDir(root_dir, std.testing.io);
     defer pins_dir.close(std.testing.io);
     const dir_stat = try pins_dir.stat(std.testing.io);
-    try std.testing.expectEqual(@as(u32, 0o700), dir_stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o700), permissionsMode(dir_stat.permissions) & 0o777);
 
     try std.testing.expectEqual(ExclusiveAttempt.busy, try tryAcquireExclusive(std.testing.io, pins_dir, "glm-0000000000000001"));
 

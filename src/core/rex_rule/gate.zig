@@ -83,6 +83,10 @@ fn envAllowsChecked(alloc: std.mem.Allocator, env: Env) !?EnvPass {
 /// `workspace_root`. Returns its real path, owned by the caller (allocated with
 /// `alloc`). Null when any check fails.
 pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) ?[]const u8 {
+    if (comptime !supportedOs()) {
+        refuse("os");
+        return null;
+    }
     return rexPathChecked(alloc, rex_bin_dir, workspace_root) catch |err| {
         refuse(@errorName(err));
         return null;
@@ -141,7 +145,7 @@ fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []c
         refuse("rex missing");
         return null;
     };
-    if ((stat.mode & std.c.S.IFMT) != std.c.S.IFREG) {
+    if (!rexIsRegular(stat.mode)) {
         refuse("rex is not a regular file");
         return null;
     }
@@ -185,7 +189,13 @@ const PathStat = struct {
 };
 
 /// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
-fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
+fn statNoFollowWindows(a: std.mem.Allocator, path: []const u8) !?PathStat {
+    _ = a;
+    _ = path;
+    return null;
+}
+
+fn statNoFollowPosix(a: std.mem.Allocator, path: []const u8) !?PathStat {
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
@@ -198,6 +208,19 @@ fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
         return .{ .mode = buf.mode, .uid = buf.uid };
     }
 }
+
+const statNoFollow = if (builtin.target.os.tag == .windows) statNoFollowWindows else statNoFollowPosix;
+
+fn rexIsRegularWindows(mode: u32) bool {
+    _ = mode;
+    return true;
+}
+
+fn rexIsRegularPosix(mode: u32) bool {
+    return (mode & std.c.S.IFMT) == std.c.S.IFREG;
+}
+
+const rexIsRegular = if (builtin.target.os.tag == .windows) rexIsRegularWindows else rexIsRegularPosix;
 
 /// True when `path` is `root` or lies below it. `/a/bc` is not inside `/a/b`.
 fn isInside(path: []const u8, root: []const u8) bool {
@@ -240,7 +263,7 @@ const Layout = struct {
     fn writeFileMode(self: *Layout, sub_path: []const u8, mode: std.posix.mode_t) !void {
         const io = io_mod.getIo();
         try self.tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "#!/bin/sh\n" });
-        try self.tmp.dir.setFilePermissions(io, sub_path, std.Io.File.Permissions.fromMode(mode), .{});
+        try self.tmp.dir.setFilePermissions(io, sub_path, io_mod.permissionsFromMode(mode), .{});
     }
 
     fn goodEnv(self: *Layout) !Env {

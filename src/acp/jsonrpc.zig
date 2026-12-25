@@ -139,7 +139,7 @@ pub const Reader = struct {
 
     pub fn init() Reader {
         if (comptime host_target.is_wasm) return .{ .read_fn = readStdin };
-        return .{ .read_fn = readStdin, .fd = std.posix.STDIN_FILENO };
+        return .{ .read_fn = readStdin, .fd = io_mod.stdinFd() };
     }
 
     pub fn deinit(self: *Reader) void {
@@ -170,7 +170,7 @@ pub const Reader = struct {
         if (comptime builtin.target.os.tag == .windows) {
             return io_mod.readStdin(destination) catch return 0;
         }
-        return std.posix.read(std.posix.STDIN_FILENO, destination) catch return 0;
+        return std.posix.read(io_mod.stdinFd(), destination) catch return 0;
     }
 
     fn buffer(self: *Reader) []u8 {

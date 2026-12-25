@@ -521,14 +521,14 @@ pub const Store = struct {
             return error.PrivateStatePermissionsUnsupported;
         }
         var tightened_home = false;
-        if (mode == .read_only and tighten and io_mod.othersCanWrite(.fromMode(durable_mode))) {
-            durable_home.setPermissions(zio, io_mod.withoutOthersWrite(.fromMode(durable_mode))) catch {
+        if (mode == .read_only and tighten and io_mod.othersCanWrite(io_mod.permissionsFromMode(durable_mode))) {
+            io_mod.setDirectoryMode(durable_home, zio, durable_mode & ~@as(std.posix.mode_t, 0o022)) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
             durable_mode = io_mod.statModeBits(try durable_home.stat(zio)) & 0o777;
             tightened_home = true;
         }
-        if (mode == .read_only and io_mod.othersCanWrite(.fromMode(durable_mode))) {
+        if (mode == .read_only and io_mod.othersCanWrite(io_mod.permissionsFromMode(durable_mode))) {
             return error.PrivateStatePermissionsUnsupported;
         }
 
@@ -904,14 +904,14 @@ pub const Store = struct {
         if (self.mode == .writable and primary_mode != 0o600) {
             return error.PrivateStatePermissionsUnsupported;
         }
-        if (self.mode == .read_only and self.tighten_loose_modes and io_mod.othersCanWrite(.fromMode(primary_mode))) {
-            file.setPermissions(zio, io_mod.withoutOthersWrite(.fromMode(primary_mode))) catch {
+        if (self.mode == .read_only and self.tighten_loose_modes and io_mod.othersCanWrite(io_mod.permissionsFromMode(primary_mode))) {
+            file.setPermissions(zio, io_mod.withoutOthersWrite(io_mod.permissionsFromMode(primary_mode))) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
             primary_mode = io_mod.statModeBits(try file.stat(zio)) & 0o777;
             self.tightened.settings = true;
         }
-        if (self.mode == .read_only and io_mod.othersCanWrite(.fromMode(primary_mode))) {
+        if (self.mode == .read_only and io_mod.othersCanWrite(io_mod.permissionsFromMode(primary_mode))) {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (verified_stat.size > max_settings_bytes) return .oversized;
@@ -4241,7 +4241,7 @@ test "read only settings rejects group or world writable policy files" {
 
     var root_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx", .{ .iterate = true });
     defer root_dir.close(io_mod.getIo());
-    root_dir.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o777)) catch return error.SkipZigTest;
+    io_mod.setDirectoryMode(root_dir, io_mod.getIo(), 0o777) catch return error.SkipZigTest;
 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home);
@@ -4250,7 +4250,7 @@ test "read only settings rejects group or world writable policy files" {
         Store.initFromHome(alloc, home, .read_only),
     );
 
-    root_dir.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o755)) catch return error.SkipZigTest;
+    io_mod.setDirectoryMode(root_dir, io_mod.getIo(), 0o755) catch return error.SkipZigTest;
     var file = try root_dir.openFile(io_mod.getIo(), "settings.json", .{ .mode = .read_write });
     file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o666)) catch {
         file.close(io_mod.getIo());
@@ -4274,7 +4274,7 @@ test "tightening read-only open removes group and other write access and records
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"auto\"}\n");
     var root_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx", .{ .iterate = true });
     defer root_dir.close(io_mod.getIo());
-    root_dir.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o775)) catch return error.SkipZigTest;
+    io_mod.setDirectoryMode(root_dir, io_mod.getIo(), 0o775) catch return error.SkipZigTest;
     var file = try root_dir.openFile(io_mod.getIo(), "settings.json", .{ .mode = .read_write });
     file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o664)) catch {
         file.close(io_mod.getIo());
@@ -4325,12 +4325,12 @@ test "read-only settings refuse a group or an other write bit alone, and tighten
         var root_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx", .{ .iterate = true });
         defer root_dir.close(io_mod.getIo());
         var file = try root_dir.openFile(io_mod.getIo(), "settings.json", .{ .mode = .read_write });
-        file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(case.file)) catch {
+        file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(case.file)) catch {
             file.close(io_mod.getIo());
             return error.SkipZigTest;
         };
         file.close(io_mod.getIo());
-        root_dir.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(case.home)) catch return error.SkipZigTest;
+        io_mod.setDirectoryMode(root_dir, io_mod.getIo(), case.home) catch return error.SkipZigTest;
         const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
         defer alloc.free(home);
 
@@ -4350,9 +4350,9 @@ test "read-only settings refuse a group or an other write bit alone, and tighten
             try std.testing.expect(primary == .valid);
         }
         const home_stat = try tmp.dir.statFile(io_mod.getIo(), "home/.fx", .{});
-        try std.testing.expectEqual(case.tight_home, home_stat.permissions.toMode() & 0o777);
+        try std.testing.expectEqual(case.tight_home, io_mod.permissionsMode(home_stat.permissions) & 0o777);
         const file_stat = try root_dir.statFile(io_mod.getIo(), "settings.json", .{});
-        try std.testing.expectEqual(case.tight_file, file_stat.permissions.toMode() & 0o777);
+        try std.testing.expectEqual(case.tight_file, io_mod.permissionsMode(file_stat.permissions) & 0o777);
     }
 }
 

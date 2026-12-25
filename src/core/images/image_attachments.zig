@@ -1019,7 +1019,7 @@ fn writeFittedCopy(
         var copy = try dir.createFile(io_mod.getIo(), name, .{
             .truncate = false,
             .exclusive = true,
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
+            .permissions = io_mod.permissionsFromMode(0o600),
             .resolve_beneath = true,
         });
         defer copy.close(io_mod.getIo());
@@ -2562,7 +2562,7 @@ pub fn clipboardImageAttachmentFromBytes(alloc: std.mem.Allocator, bytes: []cons
     {
         var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), temp_path, .{
             .exclusive = true,
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
+            .permissions = io_mod.permissionsFromMode(0o600),
         });
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), bytes);

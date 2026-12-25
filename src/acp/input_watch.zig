@@ -6,6 +6,7 @@
 //! reader's buffer, and the reader handles each line after the wait, in
 //! order, as if it had read it itself (`tests/tla/acp_eof/CatalogWait.tla`).
 
+const poll_fd = @import("../core/shared/poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const jsonrpc = @import("jsonrpc.zig");
@@ -28,7 +29,7 @@ pub const Watch = struct {
     /// The task that runs `run`, from `start` until `stop` awaits it.
     task: ?std.Io.Future(void) = null,
     /// `stop` writes to it to wake the task.
-    stop_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+    stop_pipe: [2]std.posix.fd_t = .{ io_mod.invalidFd(), io_mod.invalidFd() },
 
     /// Starts the task. The watch must stay where it is until `stop`. After
     /// the end of the input it only sets the flag. A reader that reads
@@ -43,7 +44,7 @@ pub const Watch = struct {
         }
         if (comptime builtin.single_threaded) return;
         if (reader.fd == null) return;
-        self.stop_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
+        self.stop_pipe = io_mod.pipePair() catch |err| {
             debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
             return;
         };
@@ -67,7 +68,7 @@ pub const Watch = struct {
     fn closeStopPipe(self: *Watch) void {
         _ = std.c.close(self.stop_pipe[0]);
         _ = std.c.close(self.stop_pipe[1]);
-        self.stop_pipe = .{ -1, -1 };
+        self.stop_pipe = .{ io_mod.invalidFd(), io_mod.invalidFd() };
     }
 
     /// Reads until the input ends, a line cancels the request, the read ahead
@@ -80,18 +81,18 @@ pub const Watch = struct {
         while (true) {
             if (self.checkLines(reader, &checked)) return;
 
-            var fds = [_]std.posix.pollfd{
-                .{ .fd = reader.fd.?, .events = std.posix.POLL.IN, .revents = 0 },
-                .{ .fd = self.stop_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
+            var fds = [_]poll_fd.PollFd{
+                .{ .fd = reader.fd.?, .events = poll_fd.POLL.IN, .revents = 0 },
+                .{ .fd = self.stop_pipe[0], .events = poll_fd.POLL.IN, .revents = 0 },
             };
-            _ = std.posix.poll(&fds, -1) catch |err| {
+            _ = poll_fd.poll(&fds, -1) catch |err| {
                 debug_trace.logf("acp", "input watch stopped err={s}", .{@errorName(err)});
                 return;
             };
             // macOS does not poll some devices. A read there could block
             // past `stop`, so the reader reads after the wait, as without the
             // watch.
-            if (fds[0].revents & std.posix.POLL.NVAL != 0) {
+            if (fds[0].revents & poll_fd.POLL.NVAL != 0) {
                 debug_trace.logf("acp", "input watch stopped: the input cannot be polled", .{});
                 return;
             }
@@ -132,12 +133,12 @@ pub const Watch = struct {
         while (true) {
             if (!self.readAhead(reader)) return;
             if (self.checkLines(reader, checked)) return;
-            var input = [_]std.posix.pollfd{.{ .fd = reader.fd.?, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = std.posix.poll(&input, 0) catch |err| {
+            var input = [_]poll_fd.PollFd{.{ .fd = reader.fd.?, .events = poll_fd.POLL.IN, .revents = 0 }};
+            const ready = poll_fd.poll(&input, 0) catch |err| {
                 debug_trace.logf("acp", "input watch stopped err={s}", .{@errorName(err)});
                 return;
             };
-            if (ready == 0 or input[0].revents & std.posix.POLL.NVAL != 0) return;
+            if (ready == 0 or input[0].revents & poll_fd.POLL.NVAL != 0) return;
         }
     }
 

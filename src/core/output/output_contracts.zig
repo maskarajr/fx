@@ -1216,7 +1216,7 @@ noinline fn writeSeconds(writer: *std.Io.Writer, ms: u32) std.Io.Writer.Error!vo
 pub const terminal_hung_up_exit_code: u8 = if (host_target.is_wasm)
     1
 else
-    128 + @as(u8, @intCast(@backingInt(std.posix.SIG.HUP)));
+    128 + @as(u8, @intCast(@backingInt(if (@import("builtin").target.os.tag == .windows) std.posix.SIG.TERM else std.posix.SIG.HUP)));
 
 pub const CommandFailureSnapshot = struct {
     kind: []const u8,

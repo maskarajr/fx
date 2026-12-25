@@ -4292,15 +4292,15 @@ fn addV1SessionLeavingOut(home: *OpenTestHome, link_name: []const u8) ![]u8 {
     var walker = try source.walk(a);
     defer walker.deinit();
     while (try walker.next(io)) |entry| switch (entry.kind) {
-        .directory => try target.dir.createDir(io, entry.path, .fromMode(0o700)),
+        .directory => try target.dir.createDir(io, entry.path, io_mod.permissionsFromMode(0o700)),
         .file => try target.dir.writeFile(io, .{
             .sub_path = entry.path,
             .data = try source.readFileAlloc(io, entry.path, a, .limited(1 << 24)),
-            .flags = .{ .permissions = .fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         }),
         else => return error.UnexpectedFixtureEntry,
     };
-    target.dir.createDir(io, "terminal", .fromMode(0o700)) catch |err| switch (err) {
+    target.dir.createDir(io, "terminal", io_mod.permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -4570,7 +4570,7 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
 test "a session's close frees its draft saver, its folder, and its lock" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+    try tmp.dir.createDir(std.testing.io, "session", io_mod.permissionsFromMode(0o700));
     const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
     defer std.testing.allocator.free(root);
     const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "session" });

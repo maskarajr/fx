@@ -1,3 +1,4 @@
+const poll_fd = @import("../../core/shared/poll_fd.zig");
 // Host contract:
 // - fields: stdout_file, shadow_vt, shadow_vt_alloc, layout,
 //   viewport_top_row, installed pre-fx document state
@@ -534,8 +535,8 @@ pub fn frameMayGoOut(shell: anytype, metrics: *Metrics) !bool {
 /// paints the live view before the rows above it.
 pub fn terminalHasRoom(shell: anytype) bool {
     if (comptime builtin.target.os.tag == .wasi) return true;
-    var fds = [_]std.posix.pollfd{.{ .fd = shell.stdout_file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 0) catch return true;
+    var fds = [_]poll_fd.PollFd{.{ .fd = shell.stdout_file.handle, .events = poll_fd.POLL.OUT, .revents = 0 }};
+    const ready = poll_fd.poll(&fds, 0) catch return true;
     if (ready > 0) return true;
     shell.terminal_owed.setWouldBlock(true);
     return false;
@@ -572,19 +573,19 @@ pub const Room = enum {
 /// such as a Ctrl+C, writes to `wake`.
 pub fn waitForRoom(output: std.posix.fd_t, wake: std.posix.fd_t) Room {
     while (true) {
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = output, .events = std.posix.POLL.OUT, .revents = 0 },
+        var fds = [_]poll_fd.PollFd{
+            .{ .fd = output, .events = poll_fd.POLL.OUT, .revents = 0 },
             // poll skips a negative descriptor.
-            .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake, .events = poll_fd.POLL.IN, .revents = 0 },
         };
         const outcome = poll_once.pollOnce(&fds, std.math.maxInt(i32)) catch |err| {
             debug_trace.logf("terminal", "wait for room failed err={s}", .{@errorName(err)});
             return .hung_up;
         };
         if (outcome != .ready) continue;
-        if (wake >= 0 and fds[1].revents != 0) return .woken;
-        if (fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) return .hung_up;
-        if (fds[0].revents & std.posix.POLL.OUT != 0) return .room;
+        if (!io_mod.fdMissing(wake) and fds[1].revents != 0) return .woken;
+        if (fds[0].revents & (poll_fd.POLL.HUP | poll_fd.POLL.ERR | poll_fd.POLL.NVAL) != 0) return .hung_up;
+        if (fds[0].revents & poll_fd.POLL.OUT != 0) return .room;
     }
 }
 
@@ -631,8 +632,8 @@ pub fn oweFrameTail(shell: anytype, alloc: Allocator, bytes: []const u8) bool {
 fn terminalTakesBytes(shell: anytype) bool {
     if (!shell.terminal_owed.would_block) return true;
     if (comptime builtin.target.os.tag == .wasi) return true;
-    var fds = [_]std.posix.pollfd{.{ .fd = shell.stdout_file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 0) catch return true;
+    var fds = [_]poll_fd.PollFd{.{ .fd = shell.stdout_file.handle, .events = poll_fd.POLL.OUT, .revents = 0 }};
+    const ready = poll_fd.poll(&fds, 0) catch return true;
     if (ready == 0) return false;
     shell.terminal_owed.setWouldBlock(false);
     return true;

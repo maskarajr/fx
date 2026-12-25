@@ -1537,7 +1537,7 @@ test "freed command output lines beyond compact head keep resize reprint byte-id
     try tmp.dir.createDir(
         io_mod.getIo(),
         "session",
-        std.Io.File.Permissions.fromMode(0o700),
+        io_mod.permissionsFromMode(0o700),
     );
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
@@ -1937,7 +1937,7 @@ test "full transcript page stays bounded over many trimmed command blocks" {
     try tmp.dir.createDir(
         io_mod.getIo(),
         "session",
-        std.Io.File.Permissions.fromMode(0o700),
+        io_mod.permissionsFromMode(0o700),
     );
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,
@@ -2089,7 +2089,7 @@ const TrimmedCommands = struct {
         errdefer self.capture_arena.deinit();
         errdefer self.output.deinit(alloc);
         errdefer self.tmp.cleanup();
-        try self.tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+        try self.tmp.dir.createDir(io_mod.getIo(), "session", io_mod.permissionsFromMode(0o700));
         self.session_dir = try self.tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
         errdefer self.session_dir.close(io_mod.getIo());
         self.session_path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "session");
@@ -2407,7 +2407,7 @@ fn checkTrimmedReplay(line_count: usize) !void {
     try tmp.dir.createDir(
         io_mod.getIo(),
         "session",
-        std.Io.File.Permissions.fromMode(0o700),
+        io_mod.permissionsFromMode(0o700),
     );
     var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
         .iterate = true,

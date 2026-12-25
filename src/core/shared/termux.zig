@@ -1,3 +1,4 @@
+const poll_fd = @import("poll_fd.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
@@ -273,8 +274,8 @@ test "Termux DNS closes the result queue on timeout and cancellation" {
     {
         // A failed assertion must join the task before releasing its queue.
         errdefer _ = request.cancel(io) catch {};
-        var fds = [_]std.posix.pollfd{.{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        try std.testing.expectEqual(1, try std.posix.poll(&fds, 3000));
+        var fds = [_]poll_fd.PollFd{.{ .fd = server.socket.handle, .events = poll_fd.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(1, try poll_fd.poll(&fds, 3000));
     }
     try std.testing.expectError(error.Canceled, request.cancel(io));
     const peer = try server.accept(io);
