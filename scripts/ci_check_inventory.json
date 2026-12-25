@@ -1368,6 +1368,21 @@
     },
     {
       "job": "build",
+      "step": "Cross-compile Windows",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test",
+        "E2E (deterministic)"
+      ],
+      "run": "zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-windows-gnu -Dcpu=baseline -p \"$RUNNER_TEMP/fx-windows\""
+    },
+    {
+      "job": "build",
       "step": "Smoke test fresh binary",
       "job_if": "",
       "if": "",
