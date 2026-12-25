@@ -10,7 +10,6 @@
 //! Imports only `std` and `manifest.zig` so tests and TLA+ labs can build this
 //! module standalone (`RULES.md` R1.7, R3.9).
 
-const io_mod = @import("../shared/io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const manifest = @import("manifest.zig");
@@ -989,7 +988,7 @@ fn treeDigestInner(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) !
         const st = try file.stat(io);
         if (st.kind != .file) return null;
 
-        const exec_bit: u8 = if ((io_mod.permissionsMode(st.permissions) & 0o111) != 0) 1 else 0;
+        const exec_bit: u8 = if ((pins.permissionsMode(st.permissions) & 0o111) != 0) 1 else 0;
         const size_u64: u64 = @intCast(st.size);
         hasher.update(rel);
         hasher.update(&.{ 0, exec_bit });
@@ -2388,7 +2387,7 @@ test "treeDigest hashes regular files in sorted path order, ignores .git and sou
 
     // Changing the executable bit gives a new digest.
     var auth_file = try src_dir.openFile(io, "bin/auth", .{ .mode = .read_write });
-    try auth_file.setPermissions(io, io_mod.permissionsFromMode(0o755));
+    try auth_file.setPermissions(io, pins.permissionsFromMode(0o755));
     auth_file.close(io);
     const after_exec = treeDigest(alloc, io, src).?;
     try std.testing.expect(!std.mem.eql(u8, &base, &after_exec));
