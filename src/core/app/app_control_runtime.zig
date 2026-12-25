@@ -300,8 +300,34 @@ fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_
 /// key reads once from its fd as 64 hex digits, and the fd is closed after").
 /// The caller owns the result and zeroes it before it frees it.
 fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
+    if (comptime builtin.target.os.tag == .windows) return readKeyInputWindows(alloc, fd, timeout_ms);
+    defer _ = std.c.close(fd);
+    const stat = ownerAndMode(fd) catch return error.ControlKeyUnreadable;
+    if (stat.mode & file_type_mask != socket_file_type) return error.ControlKeyNotSocket;
+    const buf = try alloc.alloc(u8, max_key_input_bytes + 1);
+    defer {
+        std.crypto.secureZero(u8, buf);
+        alloc.free(buf);
+    }
+    var len: usize = 0;
+    const deadline = io_mod.milliTimestamp() + timeout_ms;
+    while (true) {
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return error.ControlKeyUnreadable;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, @intCast(left)) catch return error.ControlKeyUnreadable;
+        if (ready == 0) return error.ControlKeyUnreadable;
+        if (len == buf.len) return error.ControlKeyInvalid;
+        const n = std.posix.read(fd, buf[len..]) catch return error.ControlKeyUnreadable;
+        if (n == 0) break;
+        len += n;
+    }
+    return alloc.dupe(u8, buf[0..len]);
+}
+
+fn readKeyInputWindows(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
     defer closeControlFd(fd);
-    const handle: std.posix.fd_t = if (comptime builtin.target.os.tag == .windows) @ptrFromInt(@as(usize, @intCast(fd))) else @intCast(fd);
+    const handle: std.posix.fd_t = @ptrFromInt(@as(usize, @intCast(fd)));
     const stat = ownerAndMode(handle) catch return error.ControlKeyUnreadable;
     if (stat.mode & file_type_mask != socket_file_type) return error.ControlKeyNotSocket;
     const buf = try alloc.alloc(u8, max_key_input_bytes + 1);
@@ -314,7 +340,7 @@ fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnr
     while (true) {
         const left = deadline - io_mod.milliTimestamp();
         if (left <= 0) return error.ControlKeyUnreadable;
-        var fds = [_]poll_fd.PollFd{.{ .fd = if (comptime builtin.target.os.tag == .windows) @ptrFromInt(@as(usize, @intCast(fd))) else @intCast(fd), .events = poll_fd.POLL.IN, .revents = 0 }};
+        var fds = [_]poll_fd.PollFd{.{ .fd = handle, .events = poll_fd.POLL.IN, .revents = 0 }};
         const ready = poll_fd.poll(&fds, @intCast(left)) catch return error.ControlKeyUnreadable;
         if (ready == 0) return error.ControlKeyUnreadable;
         if (len == buf.len) return error.ControlKeyInvalid;

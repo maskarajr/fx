@@ -7,7 +7,7 @@
 //! header, and SSE event ids and `retry`; 2026 ignores them. OAuth adds
 //! rejected requests, with their challenge, and `fetch` for any other URL.
 
-const poll_fd = @import("../../core/shared/poll_fd.zig");
+const poll_fd = @import("poll_fd.zig");
 const std = @import("std");
 const Io = std.Io;
 const lines = @import("lines.zig");
