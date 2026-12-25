@@ -711,7 +711,7 @@ function recordStdioProvenance(
 const primitiveText = {
   stdioAcquisition: new RegExp(String.raw`${stdioFile}\b`),
   streamingWrite: /\.writeStreaming(?:All)?\(/,
-  fixedDescriptor: /std\.posix\.(?:STDOUT|STDERR)_FILENO/,
+  fixedDescriptor: /std\.posix\.(?:STDOUT|STDERR)_FILENO|\b(?:stdoutFd|stderrFd)\(\)/,
   libcWrite: /std\.c\.write\(/,
   fdWrite: /\bwriteFdAll\(/,
   debugPrint: /std\.debug\.print\(/,
