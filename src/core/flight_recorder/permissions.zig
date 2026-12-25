@@ -26,3 +26,12 @@ pub fn toMode(permissions: std.Io.File.Permissions) std.posix.mode_t {
     }
     return permissions.toMode();
 }
+
+/// `Dir.setPermissions` panics on Windows in Zig 0.17. POSIX still chmods.
+pub fn setDirectory(dir: std.Io.Dir, io: std.Io, mode: std.posix.mode_t) !void {
+    if (comptime builtin.target.os.tag == .windows) {
+        try @import("windows_dir_permissions.zig").setMode(dir.handle, mode);
+        return;
+    }
+    try dir.setPermissions(io, fromMode(mode));
+}

@@ -699,17 +699,17 @@ test "a seal the folder refuses for a permission reason fails with that error, a
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0x7204, 0, 4096, 0, false);
-    try tmp.dir.setPermissions(testing.io, permissions.fromMode(0o500));
+    try permissions.setDirectory(tmp.dir, testing.io, 0o500);
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.dirModeRefuses(tmp.dir, testing.io);
     if (!refused) {
-        try tmp.dir.setPermissions(testing.io, permissions.fromMode(0o700));
+        try permissions.setDirectory(tmp.dir, testing.io, 0o700);
         seg.discardUnsealed(testing.allocator);
         return error.SkipZigTest;
     }
     const sealed = seg.seal(testing.allocator);
     // The folder is writable again before the cleanup above removes it, and before the open file is discarded below.
-    try tmp.dir.setPermissions(testing.io, permissions.fromMode(0o700));
+    try permissions.setDirectory(tmp.dir, testing.io, 0o700);
     if (sealed) |_| {
         return error.TestUnexpectedResult;
     } else |err| {

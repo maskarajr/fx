@@ -151,7 +151,7 @@ pub fn write(alloc: Allocator, dir: []const u8, key: Key, names: []const []const
     // the directory fsync inside durableReplaceVerified fails with EBADF.
     var folder = try std.Io.Dir.openDirAbsolute(io, dir, .{ .follow_symlinks = false, .iterate = true });
     defer folder.close(io);
-    try folder.setPermissions(io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirectoryMode(folder, io, 0o700);
     var name_buf: [@typeInfo(Key).array.len + ".json".len]u8 = undefined;
     const name = std.mem.print(&name_buf, "{s}.json", .{key}) catch unreachable;
     var verified: io_mod.VerifiedDir = .{ .dir = folder };

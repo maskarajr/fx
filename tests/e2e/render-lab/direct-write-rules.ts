@@ -88,6 +88,7 @@ export const allowlist: AllowRule[] = [
   rule("src/main.zig", "(?:writeStdoutFast|writeStderrFast)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write)/, "noninteractive_output", "top-level help and CLI validation output"),
   rule("src/core/shared/terminal_env.zig", "(?:stdoutIsTerminal|stdoutColumns|stderrColumns)", /fixed_descriptor/, "terminal_probe", "stdout and stderr terminal probes for top-level help, session lists, and doctor progress"),
   rule("src/core/shared/io.zig", "(?:stdinIsTerminal|stdoutIsTerminal|stderrIsTerminal|consoleWindowSize)", /fixed_descriptor/, "terminal_probe", "shared TTY and window-size probes"),
+  rule("src/core/shared/io.zig", "(?:stdoutFd|stderrFd)", /(?:stdio_acquisition|fixed_descriptor)/, "terminal_probe", "shared stdout and stderr descriptors for TTY probes and CLI output"),
   rule("src/core/shell_command/command_effect.zig", "(?:expectDirect|expectNativePrintfEquivalent)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/app/app_render_runtime.zig", "checkRewritePublicationRetry", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/flight_recorder/lab.zig", ".+", /stdio_acquisition_write/, "noninteractive_output", "flight-recorder-lab test program output"),

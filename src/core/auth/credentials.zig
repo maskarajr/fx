@@ -3592,7 +3592,7 @@ test "the gateway endpoint setting beats every Gateway source and has no stand-i
     // Linux, where a path-only handle cannot.
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirectoryMode(tmp.dir, std.testing.io, 0o700);
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
     const key_file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = io_mod.permissionsFromMode(0o600) });
     try key_file.writeStreamingAll(io_mod.getIo(), "vck_endpoint\n");

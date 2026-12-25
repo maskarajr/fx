@@ -24778,8 +24778,8 @@ test "a turn the store cannot start keeps its prompt images inline and does not 
     try std.Io.Dir.cwd().createDirPath(io, t.store.manager.root_path);
     var root = try std.Io.Dir.openDirAbsolute(io, t.store.manager.root_path, .{ .iterate = true });
     defer root.close(io);
-    try root.setPermissions(io, io_mod.permissionsFromMode(0o500));
-    defer root.setPermissions(io, io_mod.permissionsFromMode(0o700)) catch {};
+    try io_mod.setDirectoryMode(root, io, 0o500);
+    defer io_mod.setDirectoryMode(root, io, 0o700) catch {};
     if (writesWhateverTheMode(root)) return error.SkipZigTest;
     try s.savePromptImages(arena.allocator(), &images);
     try testing.expectEqual(@as(?[]u8, null), images[0].blob_path);
@@ -24955,7 +24955,7 @@ const V1Home = struct {
         for (ids) |id| {
             var dir = try v1.t.tmp.dir.openDir(io, try v1.sessionPath(id, ""), .{ .iterate = true });
             defer dir.close(io);
-            try dir.setPermissions(io, io_mod.permissionsFromMode(0o755));
+            try io_mod.setDirectoryMode(dir, io, 0o755);
             var walker = try dir.walk(a);
             defer walker.deinit();
             while (try walker.next(io)) |entry| switch (entry.kind) {
@@ -25241,7 +25241,7 @@ test "a v1 session's hosted terminal folders an old fx left readable by others c
         defer alloc.free(path);
         var dir = try t.tmp.dir.openDir(io, path, .{ .iterate = true });
         defer dir.close(io);
-        try dir.setPermissions(io, io_mod.permissionsFromMode(0o755));
+        try io_mod.setDirectoryMode(dir, io, 0o755);
     }
 
     const s = try openConverted(&t, id);
@@ -26906,7 +26906,7 @@ test "a v1 profile an old release left readable by others converts (D61)" {
     for ([_][]const u8{ ".fx", ".fx/sessions", try v1.sessionPath(v1_open_id, "") }) |path| {
         var dir = try t.tmp.dir.openDir(io, path, .{ .iterate = true });
         defer dir.close(io);
-        try dir.setPermissions(io, io_mod.permissionsFromMode(0o755));
+        try io_mod.setDirectoryMode(dir, io, 0o755);
     }
     const s = try openConverted(&t, v1_open_id);
     defer s.close();
@@ -27550,8 +27550,8 @@ test "a new session never takes an id v1's folder could not be checked for (D61)
     try t.tmp.dir.createDirPath(io, ".fx/sessions");
     var sessions = try t.tmp.dir.openDir(io, ".fx/sessions", .{ .iterate = true });
     defer sessions.close(io);
-    try sessions.setPermissions(io, io_mod.permissionsFromMode(0o000));
-    defer sessions.setPermissions(io, io_mod.permissionsFromMode(0o700)) catch {};
+    try io_mod.setDirectoryMode(sessions, io, 0o000);
+    defer io_mod.setDirectoryMode(sessions, io, 0o700) catch {};
     if (writesWhateverTheMode(sessions)) return error.SkipZigTest;
     var model = "m".*;
     try testing.expectError(error.SessionStoreUnavailable, Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model)));

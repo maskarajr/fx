@@ -6767,7 +6767,7 @@ test "a sign-in counts a saved fx login, also one it cannot read, and starts on 
     try old_tmp.dir.createDirPath(std.testing.io, ".fx");
     var old_fx = try old_tmp.dir.openDir(std.testing.io, ".fx", .{ .iterate = true });
     defer old_fx.close(std.testing.io);
-    try old_fx.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirectoryMode(old_fx, std.testing.io, 0o700);
     try old_fx.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "not json", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     const unreadable_old = savedLogin(alloc, &teams);
     try std.testing.expect(unreadable_old.present);

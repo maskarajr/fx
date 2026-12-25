@@ -233,7 +233,7 @@ const TestFolder = struct {
     fn init() !TestFolder {
         var tmp = testing.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
-        try tmp.dir.setPermissions(testing.io, io_mod.permissionsFromMode(0o700));
+        try io_mod.setDirectoryMode(tmp.dir, testing.io, 0o700);
         const fd = std.c.dup(tmp.dir.handle);
         if (fd < 0) return error.TestFolderUnavailable;
         return .{ .tmp = tmp, .folder = .{ .fd = fd } };

@@ -239,11 +239,15 @@ pub const OneShot = struct {
     owns_paste_mode: bool = false,
     on_terminal: bool = false,
 
+    fn bindStdin(self: *OneShot) void {
+        if (io_mod.fdMissing(self.fd)) self.fd = io_mod.stdinFd();
+    }
+
     pub fn begin(self: *OneShot) void {
         if (comptime !has_terminal) return;
         if (self.span) return self.beginInSpan();
+        self.bindStdin();
         if (!self.readsTerminal()) return;
-        if (io_mod.fdMissing(self.fd)) self.fd = io_mod.stdinFd();
         self.on_terminal = true;
         const drop = dropWaiting(self.fd, &self.marks, null, "before a [y/N] prompt");
         self.takeDrop(drop);
@@ -263,6 +267,7 @@ pub const OneShot = struct {
         }
         self.span_begun = true;
         if (comptime !has_terminal) return;
+        self.bindStdin();
         if (!self.readsTerminal()) return;
         if (terminal_hangup.terminalHungUp(self.fd)) return;
         self.on_terminal = true;
@@ -284,6 +289,7 @@ pub const OneShot = struct {
     }
 
     fn beginInSpan(self: *OneShot) void {
+        self.bindStdin();
         const drop = dropWaiting(self.fd, &self.marks, null, "before a [y/N] prompt in a command's paste mode");
         self.takeDrop(drop);
     }

@@ -11,6 +11,10 @@ const windows_console = if (builtin.target.os.tag == .windows)
     @import("windows_console.zig")
 else
     struct {};
+const windows_dir_permissions = if (builtin.target.os.tag == .windows)
+    @import("windows_dir_permissions.zig")
+else
+    struct {};
 
 pub const RawEnviron = [*:null]const ?[*:0]const u8;
 
@@ -1727,10 +1731,13 @@ pub fn statModeBits(stat: std.Io.File.Stat) std.posix.mode_t {
     return stat.permissions.toMode();
 }
 
-/// `Dir.setPermissions` panics on Windows in Zig 0.17. Directory privacy there
-/// comes from the profile ACL, so this is a no-op on Windows and chmod elsewhere.
+/// `Dir.setPermissions` panics on Windows in Zig 0.17. POSIX still chmods.
+/// Windows writes a protected DACL from the same mode bits.
 pub fn setDirectoryMode(dir: std.Io.Dir, zio: std.Io, mode: std.posix.mode_t) !void {
-    if (comptime builtin.target.os.tag == .windows) return;
+    if (comptime builtin.target.os.tag == .windows) {
+        try windows_dir_permissions.setMode(dir.handle, mode);
+        return;
+    }
     try dir.setPermissions(zio, permissionsFromMode(mode));
 }
 
@@ -3682,6 +3689,17 @@ test "caller-owned directory rejects unsafe private children" {
         error.DurablePathUnsafe,
         openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "link"),
     );
+}
+
+test "setDirectoryMode changes a folder without panicking" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(getIo(), "private", permissionsFromMode(0o700));
+    var dir = try tmp.dir.openDir(getIo(), "private", .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(getIo());
+    try setDirectoryMode(dir, getIo(), 0o700);
+    try setDirectoryMode(dir, getIo(), 0o500);
+    try setDirectoryMode(dir, getIo(), 0o700);
 }
 
 test "a folder that need not be private opens whatever its mode, but never through a symlink" {

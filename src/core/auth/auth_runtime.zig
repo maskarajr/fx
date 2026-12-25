@@ -9694,7 +9694,7 @@ test "the gateway endpoint key is read again from its file after a refusal, and 
     // Linux, where a path-only handle cannot.
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirectoryMode(tmp.dir, std.testing.io, 0o700);
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
@@ -9750,7 +9750,7 @@ test "choosing another Gateway sign-in while the gateway endpoint is set keeps t
     // Linux, where a path-only handle cannot.
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirectoryMode(tmp.dir, std.testing.io, 0o700);
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
     {
         const file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = io_mod.permissionsFromMode(0o600) });

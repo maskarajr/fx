@@ -202,7 +202,7 @@ test "a draft file others can read, or a folder others can enter, is refused" {
     try testing.expectEqual(Loaded.refused, try tmp.loadText(2_000));
 
     try tmp.storeText("private again", test_max_bytes, 3_000);
-    try tmp.dir.dir.setPermissions(testing.io, io_mod.permissionsFromMode(0o755));
+    try io_mod.setDirectoryMode(tmp.dir.dir, testing.io, 0o755);
     try testing.expectEqual(Loaded.refused, try tmp.loadText(3_100));
     try testing.expectError(error.PrivateStatePermissionsUnsupported, tmp.storeText("more", test_max_bytes, 3_200));
 }

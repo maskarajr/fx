@@ -522,7 +522,7 @@ pub const Store = struct {
         }
         var tightened_home = false;
         if (mode == .read_only and tighten and io_mod.othersCanWrite(io_mod.permissionsFromMode(durable_mode))) {
-            durable_home.setPermissions(zio, io_mod.withoutOthersWrite(io_mod.permissionsFromMode(durable_mode))) catch {
+            io_mod.setDirectoryMode(durable_home, zio, durable_mode & ~@as(std.posix.mode_t, 0o022)) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
             durable_mode = io_mod.statModeBits(try durable_home.stat(zio)) & 0o777;
@@ -4241,7 +4241,7 @@ test "read only settings rejects group or world writable policy files" {
 
     var root_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx", .{ .iterate = true });
     defer root_dir.close(io_mod.getIo());
-    root_dir.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o777)) catch return error.SkipZigTest;
+    io_mod.setDirectoryMode(root_dir, io_mod.getIo(), 0o777) catch return error.SkipZigTest;
 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home);
@@ -4250,7 +4250,7 @@ test "read only settings rejects group or world writable policy files" {
         Store.initFromHome(alloc, home, .read_only),
     );
 
-    root_dir.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o755)) catch return error.SkipZigTest;
+    io_mod.setDirectoryMode(root_dir, io_mod.getIo(), 0o755) catch return error.SkipZigTest;
     var file = try root_dir.openFile(io_mod.getIo(), "settings.json", .{ .mode = .read_write });
     file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o666)) catch {
         file.close(io_mod.getIo());
@@ -4274,7 +4274,7 @@ test "tightening read-only open removes group and other write access and records
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"auto\"}\n");
     var root_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx", .{ .iterate = true });
     defer root_dir.close(io_mod.getIo());
-    root_dir.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o775)) catch return error.SkipZigTest;
+    io_mod.setDirectoryMode(root_dir, io_mod.getIo(), 0o775) catch return error.SkipZigTest;
     var file = try root_dir.openFile(io_mod.getIo(), "settings.json", .{ .mode = .read_write });
     file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o664)) catch {
         file.close(io_mod.getIo());
@@ -4330,7 +4330,7 @@ test "read-only settings refuse a group or an other write bit alone, and tighten
             return error.SkipZigTest;
         };
         file.close(io_mod.getIo());
-        root_dir.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(case.home)) catch return error.SkipZigTest;
+        io_mod.setDirectoryMode(root_dir, io_mod.getIo(), case.home) catch return error.SkipZigTest;
         const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
         defer alloc.free(home);
 

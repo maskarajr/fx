@@ -1022,7 +1022,7 @@ fn ensurePrivateDir(io: std.Io, path: []const u8) !void {
     // which fchmod rejects with EBADF (as `settings_store` opens its home).
     var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    try dir.setPermissions(io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirectoryMode(dir, io, 0o700);
 }
 
 fn withFailure(base: Outcome, status: Status, reason: policy.Reason) Outcome {
@@ -6162,8 +6162,8 @@ test "capture retention: a store that cannot be pruned stops eviction after the 
     const pack = try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "objects", "pack" });
     var pack_dir = try std.Io.Dir.openDirAbsolute(testing.io, pack, .{ .iterate = true });
     defer pack_dir.close(testing.io);
-    try pack_dir.setPermissions(testing.io, io_mod.permissionsFromMode(0o500));
-    defer pack_dir.setPermissions(testing.io, io_mod.permissionsFromMode(0o700)) catch {};
+    try io_mod.setDirectoryMode(pack_dir, testing.io, 0o500);
+    defer io_mod.setDirectoryMode(pack_dir, testing.io, 0o700) catch {};
     const probe = try std.Io.Dir.path.join(repos.arena, &.{ pack, "probe" });
     if (std.Io.Dir.createFileAbsolute(testing.io, probe, .{})) |file| {
         // A user that ignores permissions, such as root, can still write.

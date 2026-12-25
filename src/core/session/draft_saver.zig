@@ -855,7 +855,7 @@ test "a draft folder others can enter, or one reached through a symlink, is neve
     try testing.expect(!saver.ready and saver.offered == null);
 
     var real_dir = try root.tmp.dir.openDir(testing.io, "real", .{ .iterate = true });
-    try real_dir.setPermissions(testing.io, io_mod.permissionsFromMode(0o755));
+    try io_mod.setDirectoryMode(real_dir, testing.io, 0o755);
     real_dir.close(testing.io);
     for ([_]Place.Kind{ .saved_session, .new_session }) |kind| {
         if (kind == .new_session) {
