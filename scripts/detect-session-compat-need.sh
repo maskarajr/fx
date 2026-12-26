@@ -43,6 +43,7 @@ else
     case "$path" in
       src/core/session/* | src/core/session_manager/* | src/core/compactor/* | \
         tests/e2e/session-compat/* | tests/e2e/saved-sessions.ts | tests/e2e/tmux-helpers.ts | \
+        tests/e2e/windows-pty-session.ts | tests/e2e/windows-vt-grid.ts | \
         tests/e2e/fixtures/held-replies.ts | tests/e2e/fx-spawn.ts | tests/evals/eval-helpers.ts | \
         build.zig | build.zig.zon | .github/workflows/session-compat.yml | scripts/detect-session-compat-need.sh | \
         scripts/clean-git.sh | scripts/ci-diff-base.sh)

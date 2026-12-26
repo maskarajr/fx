@@ -26,6 +26,7 @@
 # (the menu selection driver reads with it), the shared TLC code in tests/tla/lib/ (the MCP
 # driver's bridge runs it), the MCP fixtures in tests/e2e/fixtures/, or the
 # helpers the drivers load: tests/e2e/tmux-helpers.ts,
+# tests/e2e/windows-pty-session.ts, tests/e2e/windows-vt-grid.ts,
 # tests/evals/eval-helpers.ts, tests/e2e/render-lab/tape.ts,
 # tests/e2e/mcp-rules-paths.ts and the tests/e2e/fx-spawn.ts it imports, and
 # tests/e2e/conditional-guidance-oracle.ts.
@@ -51,8 +52,9 @@
 # src/ui/transcript/transcript_window*, that model, its drivers in
 # tests/tla/drivers/transcript_window/, the driver code they share:
 # tests/tla/drivers/lib/ and tests/tla/drivers/graph.mjs, or the helpers
-# those drivers load: tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
-# and tests/evals/eval-helpers.ts.
+# those drivers load: tests/e2e/tmux-helpers.ts,
+# tests/e2e/windows-pty-session.ts, tests/e2e/windows-vt-grid.ts,
+# tests/e2e/saved-sessions.ts, and tests/evals/eval-helpers.ts.
 #
 # subagent: the TLA+ subagent deep models, subagent, turn cancel, and
 # session models, and subagent and session-write drivers jobs
@@ -74,7 +76,8 @@
 # src/core/session_manager/session.zig that the accepted-input and turn
 # cancel models check, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
-# tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
+# tests/e2e/tmux-helpers.ts, tests/e2e/windows-pty-session.ts,
+# tests/e2e/windows-vt-grid.ts, tests/e2e/saved-sessions.ts,
 # tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts,
 # tests/e2e/fixtures/shared-helpers.ts, tests/e2e/preloaded-libraries.ts, and
 # tests/e2e/fixtures/session-write-fault.c.
@@ -86,7 +89,8 @@
 # src/core/execution/managed_execution.zig, src/tools/shell/, that model, its
 # drivers in tests/tla/drivers/managed_execution/, the shared code in
 # tests/tla/lib/, tests/tla/drivers/lib/, and tests/tla/drivers/graph.mjs, or
-# the helpers those drivers load: tests/e2e/tmux-helpers.ts and
+# the helpers those drivers load: tests/e2e/tmux-helpers.ts,
+# tests/e2e/windows-pty-session.ts, tests/e2e/windows-vt-grid.ts, and
 # tests/evals/eval-helpers.ts.
 #
 # acp: the TLA+ ACP models and drivers job model-checks tests/tla/acp/ and
@@ -94,6 +98,7 @@
 # it touches src/acp/, those models, their drivers in tests/tla/drivers/acp/,
 # the code they share: tests/tla/drivers/lib/ and tests/tla/lib/, or the
 # helpers the drivers load: the fake Gateway in tests/e2e/tmux-helpers.ts,
+# tests/e2e/windows-pty-session.ts, tests/e2e/windows-vt-grid.ts,
 # tests/evals/eval-helpers.ts, and the saved-session helpers in
 # tests/e2e/saved-sessions.ts.
 #
@@ -104,8 +109,10 @@
 # src/core/hosts/native_keychain.zig (the keyed Keychain items), the models in
 # tests/tla/auth/, or the shared TLC code in tests/tla/lib/.
 #
-# tests/e2e/tmux-helpers.ts imports tests/e2e/fixtures/held-replies.ts, so
-# each check that tmux-helpers.ts starts also runs when that file changes.
+# tests/e2e/tmux-helpers.ts imports tests/e2e/fixtures/held-replies.ts,
+# tests/e2e/windows-pty-session.ts, and tests/e2e/windows-vt-grid.ts, so
+# each check that tmux-helpers.ts starts also runs when one of those files
+# changes.
 #
 # All seven run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, the scripts/clean-git.sh it sources,
@@ -318,7 +325,7 @@ while IFS= read -r -d '' path; do
     tests/e2e/fixtures/mcp-modern-http.ts)
       require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the accepted-input driver loads changed" ;;
-    tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/evals/eval-helpers.ts)
+    tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/e2e/windows-pty-session.ts | tests/e2e/windows-vt-grid.ts | tests/evals/eval-helpers.ts)
       require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the subagent and session drivers load changed"
       require_managed_execution "$path: a file the shell quiet notice driver loads changed"
@@ -336,7 +343,7 @@ while IFS= read -r -d '' path; do
   # The transcript window drivers load these helpers too. The arms above
   # match them first, so they are checked here on their own.
   case "$path" in
-    tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
+    tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/e2e/windows-pty-session.ts | tests/e2e/windows-vt-grid.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
       require_transcript_window "$path: a file the transcript window drivers load changed" ;;
   esac
 done < "$tmp"

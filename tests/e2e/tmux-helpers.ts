@@ -24,6 +24,12 @@ import {
   refuseFxChildEnv,
 } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import {
+  conptyAvailable,
+  killLiveWindowsPtySessions,
+  WindowsPtySession,
+  windowsBash,
+} from "./windows-pty-session";
 
 // A pane inherits the tmux server's environment, which a developer's shell
 // may have filled, so a test's tmux launch drops the same names as every
@@ -71,6 +77,7 @@ export function canonicalSubagentIdForStore(childId: string): string {
 }
 
 export function terminalFixtureShell(): string {
+  if (process.platform === "win32") return windowsBash();
   for (const path of ["/bin/zsh", "/bin/bash"]) {
     if (existsSync(path)) return path;
   }
@@ -1290,6 +1297,10 @@ export class TmuxSession {
       );
     }
 
+    if (process.platform === "win32") {
+      return WindowsPtySession.create(opts) as unknown as TmuxSession;
+    }
+
     const sequence = ++sessionCounter;
     const name = `fx-test-${process.pid}-${sequence}`;
     const resolvedSocketName = socketName ?? (isolated
@@ -2306,6 +2317,10 @@ export class TmuxSession {
 /// A kill that throws still ends its session by name, the later sessions
 /// still end, and the errors are thrown together at the end.
 export async function killLiveTmuxSessions(): Promise<void> {
+  if (process.platform === "win32") {
+    await killLiveWindowsPtySessions();
+    return;
+  }
   const running = new Map<string, ReadonlySet<string> | null>();
   const failures: unknown[] = [];
   for (const session of [...liveSessions]) {
@@ -2370,6 +2385,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 export function tmuxAvailable(): boolean {
+  if (process.platform === "win32") return conptyAvailable();
   try {
     execSync("tmux -V", { stdio: "pipe" });
     return true;

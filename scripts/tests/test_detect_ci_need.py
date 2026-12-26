@@ -323,7 +323,7 @@ class DetectCiNeedTests(unittest.TestCase):
 
     def test_the_fake_gateway_needs_each_check_that_loads_it(self) -> None:
         self.commit_each(
-            ("tests/e2e/tmux-helpers.ts", "tests/e2e/fixtures/held-replies.ts"),
+            ("tests/e2e/tmux-helpers.ts", "tests/e2e/fixtures/held-replies.ts", "tests/e2e/windows-pty-session.ts", "tests/e2e/windows-vt-grid.ts"),
             libfx=False,
             mcp=True,
             transcript_window=True,

@@ -46,6 +46,8 @@ export function verdictOf(entry: Case, ok: boolean): string {
 export const SHARED_FILES = [
   "tests/e2e/real-path-corpus/**",
   "tests/e2e/tmux-helpers.ts",
+  "tests/e2e/windows-pty-session.ts",
+  "tests/e2e/windows-vt-grid.ts",
   "tests/e2e/fx-spawn.ts",
   "tests/e2e/saved-sessions.ts",
   "tests/e2e/render-lab/tape.ts",
