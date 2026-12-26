@@ -31,6 +31,8 @@ NEEDED_PATHS = (
     "tests/e2e/session-compat/run.sh",
     "tests/e2e/saved-sessions.ts",
     "tests/e2e/tmux-helpers.ts",
+    "tests/e2e/windows-pty-session.ts",
+    "tests/e2e/windows-vt-grid.ts",
     "tests/e2e/fixtures/held-replies.ts",
     "tests/e2e/fx-spawn.ts",
     "tests/evals/eval-helpers.ts",
