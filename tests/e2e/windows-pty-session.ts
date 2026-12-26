@@ -713,7 +713,7 @@ export class WindowsPtySession {
   }
 
   run(): never {
-    throw new Error("tmux run() is not used on the Windows ConPTY path");
+    throw new Error("session.run is not used on the Windows ConPTY path");
   }
 }
 
